@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SMK-25 config</title>
+<style>
+  :root { color-scheme: light dark; --line: #8885; }
+  body { font: 14px system-ui, sans-serif; max-width: 860px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 20px; } h2 { font-size: 15px; margin-top: 24px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+  input, select, button { font: inherit; }
+  input[type=number] { width: 4.5em; }
+  .pads { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .pad { border: 1px solid var(--line); border-top-width: 6px; border-radius: 6px; padding: 6px; }
+  .pad label { display: flex; justify-content: space-between; margin-top: 3px; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border-bottom: 1px solid var(--line); padding: 3px 6px; text-align: left; }
+  #status { min-height: 1.4em; font-weight: 600; }
+  .note { opacity: .75; }
+</style>
+</head>
+<body>
+<h1>SMK-25 config (factory firmware)</h1>
+<p><a href="index.html">SMC-PAD config</a></p>
+<p class="note">This writes to the keyboard's settings memory the way no M-Vave document describes; it was
+worked out from the keyboard itself. A backup file is downloaded before the first write: keep it.
+Switch the keyboard off and on after writing. Close Midi Suite first.</p>
+<div class="row">
+  <button id="connect">Connect and read</button>
+  <label>Preset <select id="slot"></select></label>
+  <button id="write" disabled>Write this preset</button>
+  <button id="backup" disabled>Save backup</button>
+  <label>Restore backup <input type="file" id="restore" accept=".bin" disabled></label>
+</div>
+<div id="status">Not connected. Use Chrome or Edge.</div>
+<div class="row">
+  <label>Load into this preset <select id="profile"></select></label>
+  <button id="load" disabled>Load</button>
+</div>
+<p class="note">Keys, the Play/Stop/Record buttons and the touch strips are left as they are.</p>
+<h2>Pads <select id="bank"><option value="0">Bank A (pads 1-8)</option><option value="1">Bank B (PAD-B)</option></select></h2>
+<div class="pads" id="pads"></div>
+<h2>Knobs</h2>
+<table id="knobs"></table>
+
+<script>
+"use strict";
+// ---- settings sector (flash 0x7E000): 8 presets of 474 bytes, then "usrdata" -----------------
+const BASE = 0x7E000, SECTOR = 4096, PRESET = 474, PRESETS = 8, MARK = 0xED0;
+const KNOB = 241, PAD = 336;                     // knob: kind ch num min max; pad: kind ch num min max r g b
+const NOTE = 0, CC = 2;
+
+const isSector = s => s.length === SECTOR && String.fromCharCode(...s.slice(MARK, MARK + 7)) === "usrdata";
+
+function decode(s, n) {
+  const p = s.slice(PRESET * n, PRESET * (n + 1));
+  return {
+    pads: Array.from({ length: 16 }, (_, i) => {
+      const [kind, ch, num, min, max, r, g, b] = p.slice(PAD + 8 * i, PAD + 8 * i + 8);
+      return { kind, ch: ch + 1, num, min, max, rgb: [r, g, b] };
+    }),
+    knobs: Array.from({ length: 16 }, (_, i) => {
+      const [kind, ch, num, min, max] = p.slice(KNOB + 6 * i, KNOB + 6 * i + 5);
+      return { kind, ch: ch + 1, num, min, max };
+    }),
+  };
+}
+
+// a copy of the sector with preset n's pads and knobs replaced; every other byte is kept
+function encode(s, n, preset) {
+  const out = Uint8Array.from(s);
+  const put = (at, values) => values.forEach((v, i) => {
+    if (!Number.isInteger(v) || v < 0 || v > 255) throw new Error("value out of range: " + v);
+    out[PRESET * n + at + i] = v;
+  });
+  const midi = (o) => {
+    if (o.ch < 1 || o.ch > 16 || o.num < 0 || o.num > 127) throw new Error("channel is 1-16, note / CC is 0-127");
+    return [o.kind, o.ch - 1, o.num, o.min, o.max];
+  };
+  preset.pads.forEach((p, i) => put(PAD + 8 * i, [...midi(p), ...p.rgb]));
+  preset.knobs.forEach((k, i) => put(KNOB + 6 * i, midi(k)));
+  return out;
+}
+
+// ---- presets --------------------------------------------------------------------------------
+const RED = [255, 0, 0], ORANGE = [255, 100, 0], YELLOW = [255, 220, 0], GREEN = [0, 255, 0],
+      CYAN = [0, 200, 200], BLUE = [0, 0, 255], PURPLE = [170, 0, 255];
+function apply(preset, notes, ch, colors, ccs) {
+  preset.pads.forEach((p, i) => Object.assign(p, { kind: NOTE, ch, num: notes[i], min: 0, max: 127, rgb: colors[i] }));
+  preset.knobs.forEach((k, i) => Object.assign(k, { kind: CC, ch: 1, num: ccs[i], min: 0, max: 127 }));
+}
+const PROFILES = {
+  shrubDrums: ["SHRUB drums", pre => apply(pre,
+    [36, 38, 42, 46, 35, 40, 39, 37, 41, 47, 56, 49, 43, 45, 48, 50], 10,
+    [RED, ORANGE, YELLOW, YELLOW, RED, ORANGE, ORANGE, ORANGE,
+     GREEN, GREEN, CYAN, PURPLE, GREEN, GREEN, GREEN, GREEN],
+    [16, 17, 18, 19, 74, 71, 70, 7, 73, 75, 78, 72, 91, 94, 92, 93])],
+  shrubBass: ["SHRUB bass (set BASS CH to 2 on the FM-1)", pre => apply(pre,
+    Array.from({ length: 16 }, (_, i) => 36 + i), 2,
+    Array.from({ length: 16 }, (_, i) => (i % 12 === 0 ? RED : GREEN)),
+    [115, 116, 117, 118, 119, 13, 12, 89, 16, 17, 18, 19, 91, 94, 92, 103])],
+};
+
+// ---- SINCO service protocol (docs/sinco-protocol.md) -----------------------------------------
+function frame(cmd, payload) {
+  const sum = payload.reduce((a, b) => a + b, 0);
+  const n = payload.length;
+  const bytes = [0, 0x59, cmd, n & 255, (n >> 8) & 255, (n >> 16) & 255, ...payload, ~sum & 255];
+  const out = [0xF0];
+  let acc = 0, bits = 0;
+  for (const b of bytes) {
+    acc |= b << bits;
+    bits += 8;
+    while (bits >= 7) { out.push(acc & 127); acc >>= 7; bits -= 7; }
+  }
+  if (bits) out.push(acc & 127);
+  out.push(0xF7);
+  return out;
+}
+function unframe(sysex) {
+  const bytes = [];
+  let acc = 0, bits = 0;
+  for (const b of sysex.slice(1, -1)) {
+    acc |= (b & 127) << bits;
+    bits += 7;
+    while (bits >= 8) { bytes.push(acc & 255); acc >>= 8; bits -= 8; }
+  }
+  if (bytes[0] !== 0 || bytes[1] !== 0x59) return null;
+  const n = bytes[3] | bytes[4] << 8 | bytes[5] << 16;
+  const body = bytes.slice(6, 6 + n);
+  if (bytes[6 + n] !== (~body.reduce((a, b) => a + b, 0) & 255)) return null;
+  return { cmd: bytes[2], body };
+}
+const le = (v, n) => Array.from({ length: n }, (_, i) => (v >> (8 * i)) & 255);
+
+function flash(send) {                    // send(cmd, payload) -> Promise<{cmd, body}>
+  async function read() {
+    const out = new Uint8Array(SECTOR);
+    for (let at = 0; at < SECTOR; at += 256) {
+      const r = await send(0x23, [0, ...le(BASE + at, 4), ...le(256, 3)]);
+      if (r.cmd !== 0x23 || r.body.length !== 264) throw new Error("the keyboard refused a read");
+      out.set(r.body.slice(8), at);
+    }
+    return out;
+  }
+  async function ok(cmd, payload) {
+    const r = await send(cmd, payload);
+    if (r.body[0] !== 0 || (r.cmd !== 0 && r.cmd !== cmd)) throw new Error("the keyboard refused command " + cmd);
+  }
+  async function program(data) {
+    await ok(0x21, [0, ...le(BASE, 4)]);
+    for (let at = 0; at < SECTOR; at += 256)
+      await ok(0x22, [0, ...le(BASE + at, 4), ...le(256, 3), ...data.slice(at, at + 256)]);
+    const back = await read();
+    if (back.some((v, i) => v !== data[i])) throw new Error("read-back does not match");
+  }
+  async function replace(data, previous) {      // write; on failure put the previous bytes back
+    if (!isSector(data) || !isSector(previous)) throw new Error("not an SMK-25 settings sector");
+    try {
+      await program(data);
+    } catch (e) {
+      try { await program(previous); }
+      catch (again) { throw new Error(e.message + "; RESTORING FAILED - leave the keyboard on and use Restore backup"); }
+      throw new Error(e.message + "; the previous settings were restored");
+    }
+  }
+  return { read, replace };
+}
+
+// ---- page -----------------------------------------------------------------------------------
+if (typeof document !== "undefined") {
+  const $ = id => document.getElementById(id);
+  let memory = null, edited = null, dev = null, waiting = null, saved = false, busy = false;
+  const say = t => { $("status").textContent = t; };
+  const el = (tag, props = {}, ...kids) => {
+    const e = Object.assign(document.createElement(tag), props);
+    e.append(...kids);
+    return e;
+  };
+  const number = (o, key, min, max) => el("input", { type: "number", min, max, value: o[key],
+    onchange: e => { o[key] = Number(e.target.value); } });
+  const hex = rgb => "#" + rgb.map(v => v.toString(16).padStart(2, "0")).join("");
+
+  function draw() {
+    if (!edited) return;
+    const bank = Number($("bank").value);
+    $("pads").replaceChildren();
+    for (let row = 1; row >= 0; row--) for (let col = 0; col < 4; col++) {
+      const i = bank * 8 + row * 4 + col, p = edited.pads[i];
+      const kind = el("select", { onchange: e => { p.kind = Number(e.target.value); } },
+        el("option", { value: NOTE }, "Note"));
+      if (p.kind !== NOTE) kind.append(el("option", { value: p.kind }, "DAW / other (" + p.kind + ")"));
+      kind.value = p.kind;
+      const box = el("div", { className: "pad" }, el("b", {}, "Pad " + (row * 4 + col + 1)),
+        el("label", {}, "Type", kind),
+        el("label", {}, "Note", number(p, "num", 0, 127)),
+        el("label", {}, "Ch", number(p, "ch", 1, 16)),
+        el("label", {}, "Light", el("input", { type: "color", value: hex(p.rgb), onchange: e => {
+          p.rgb = [1, 3, 5].map(at => parseInt(e.target.value.slice(at, at + 2), 16));
+          draw();
+        } })));
+      box.style.borderTopColor = hex(p.rgb);
+      $("pads").append(box);
+    }
+    $("knobs").replaceChildren(el("tr", {}, ...["Bank", "Knob", "CC", "Channel"].map(t => el("th", {}, t))),
+      ...edited.knobs.map((k, i) => el("tr", {}, el("td", {}, i < 8 ? "A" : "B"), el("td", {}, String(i % 8 + 1)),
+        el("td", {}, number(k, "num", 0, 127)), el("td", {}, number(k, "ch", 1, 16)))));
+  }
+  const open = () => { edited = decode(memory, Number($("slot").value)); draw(); };
+
+  function send(cmd, payload) {
+    return new Promise((done, fail) => {
+      waiting = done;
+      dev.send(frame(cmd, payload));
+      setTimeout(() => { if (waiting === done) { waiting = null; fail(new Error("the keyboard did not answer")); } }, 2000);
+    });
+  }
+  const link = flash(send);
+  const run = fn => async () => {
+    if (busy) return;
+    busy = true;
+    try { await fn(); } catch (e) { say("Failed: " + e.message); }
+    busy = false;
+  };
+  const download = () => {
+    const a = el("a", { download: "smk25-settings-" + new Date().toISOString().replace(/[:.]/g, "-") + ".bin",
+      href: URL.createObjectURL(new Blob([memory])) });
+    a.click();
+    saved = true;
+  };
+
+  $("connect").onclick = run(async () => {
+    const midi = await navigator.requestMIDIAccess({ sysex: true });
+    const find = ports => [...ports.values()].find(p => p.name.includes("SMK25-Private"));
+    const input = find(midi.inputs);
+    dev = find(midi.outputs);
+    if (!input || !dev) throw new Error("no SMK-25 found: plug it in over USB and switch it on");
+    input.onmidimessage = e => {
+      const r = e.data[0] === 0xF0 && waiting && unframe([...e.data]);
+      if (r) { const w = waiting; waiting = null; w(r); }
+    };
+    const id = await send(0x11, []);
+    const name = String.fromCharCode(...id.body).split("\0")[0];
+    if (!name.startsWith("SMK25V2")) throw new Error("this is " + name + ", not the SMK-25 this page knows");
+    say("Reading " + name + "...");
+    const sector = await link.read();
+    if (!isSector(sector)) throw new Error("the settings are not laid out as expected; nothing was changed");
+    memory = sector;
+    saved = false;
+    for (const id of ["write", "backup", "restore", "load"]) $(id).disabled = false;
+    open();
+    say("Read " + name + ". Pick a preset.");
+  });
+  $("write").onclick = run(async () => {
+    const n = Number($("slot").value);
+    const next = encode(memory, n, edited);
+    if (!confirm("Overwrite preset " + (n + 1) + " on the keyboard?")) return;
+    if (!saved) download();
+    say("Writing, do not unplug...");
+    await link.replace(next, memory);
+    memory = next;
+    say("Preset " + (n + 1) + " written and checked. Switch the keyboard off and on, then select it with BT + PAD-B.");
+  });
+  $("backup").onclick = () => download();
+  $("restore").onchange = run(async () => {
+    const data = new Uint8Array(await $("restore").files[0].arrayBuffer());
+    $("restore").value = "";
+    if (!isSector(data)) throw new Error("that file is not an SMK-25 settings backup");
+    if (!confirm("Replace all 8 presets on the keyboard with this backup?")) return;
+    say("Restoring, do not unplug...");
+    await link.replace(data, await link.read());
+    memory = data;
+    open();
+    say("Backup restored. Switch the keyboard off and on.");
+  });
+  $("slot").onchange = () => memory && open();
+  $("bank").onchange = draw;
+  $("load").onclick = () => { PROFILES[$("profile").value][1](edited); draw(); say("Loaded. Write this preset to use it."); };
+  for (let i = 0; i < PRESETS; i++) $("slot").append(el("option", { value: i }, String(i + 1)));
+  for (const [key, [label]] of Object.entries(PROFILES)) $("profile").append(el("option", { value: key }, label));
+}
+if (typeof module !== "undefined")
+  module.exports = { decode, encode, isSector, frame, unframe, flash, PROFILES, BASE, SECTOR, PRESET };
+</script>
+</body>
+</html>
