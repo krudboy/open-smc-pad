@@ -38,9 +38,11 @@ Switch the keyboard off and on after writing. Close Midi Suite first.</p>
   <label>Load into this preset <select id="profile"></select></label>
   <button id="load" disabled>Load</button>
 </div>
-<p class="note">Keys, the Play/Stop/Record buttons and the touch strips are left as they are.</p>
+<p class="note">Keys and the touch strips are left as they are.</p>
 <h2>Pads <select id="bank"><option value="0">Bank A (pads 1-8)</option><option value="1">Bank B (PAD-B)</option></select></h2>
 <div class="pads" id="pads"></div>
+<h2>Buttons</h2>
+<table id="buttons"></table>
 <h2>Knobs</h2>
 <table id="knobs"></table>
 
@@ -48,7 +50,7 @@ Switch the keyboard off and on after writing. Close Midi Suite first.</p>
 "use strict";
 // ---- settings sector (flash 0x7E000): 8 presets of 474 bytes, then "usrdata" -----------------
 const BASE = 0x7E000, SECTOR = 4096, PRESET = 474, PRESETS = 8, MARK = 0xED0;
-const KNOB = 241, PAD = 336;                     // knob: kind ch num min max; pad: kind ch num min max r g b
+const BUTTON = 30, RECORD = 70, KNOB = 241, PAD = 336;   // button: kind ch num ? ? length data[64]                     // knob: kind ch num min max; pad: kind ch num min max r g b
 const NOTE = 0, CC = 2;
 
 const isSector = s => s.length === SECTOR && String.fromCharCode(...s.slice(MARK, MARK + 7)) === "usrdata";
@@ -56,6 +58,7 @@ const isSector = s => s.length === SECTOR && String.fromCharCode(...s.slice(MARK
 function decode(s, n) {
   const p = s.slice(PRESET * n, PRESET * (n + 1));
   return {
+    buttons: [0, 1, 2].map(i => [...p.slice(BUTTON + RECORD * i, BUTTON + RECORD * (i + 1))]),
     pads: Array.from({ length: 16 }, (_, i) => {
       const [kind, ch, num, min, max, r, g, b] = p.slice(PAD + 8 * i, PAD + 8 * i + 8);
       return { kind, ch: ch + 1, num, min, max, rgb: [r, g, b] };
@@ -78,10 +81,23 @@ function encode(s, n, preset) {
     if (o.ch < 1 || o.ch > 16 || o.num < 0 || o.num > 127) throw new Error("channel is 1-16, note / CC is 0-127");
     return [o.kind, o.ch - 1, o.num, o.min, o.max];
   };
+  preset.buttons.forEach((record, i) => put(BUTTON + RECORD * i, record));
   preset.pads.forEach((p, i) => put(PAD + 8 * i, [...midi(p), ...p.rgb]));
   preset.knobs.forEach((k, i) => put(KNOB + 6 * i, midi(k)));
   return out;
 }
+
+// what a transport button can be set to send (experimental: kind 4 is what sends the message as is)
+const MESSAGES = { start: ["MIDI Start", [0xFA]], stop: ["MIDI Stop", [0xFC]], cont: ["MIDI Continue", [0xFB]],
+  mmcPlay: ["MMC Play", [0xF0, 0x7F, 0x7F, 6, 2, 0xF7]], mmcStop: ["MMC Stop", [0xF0, 0x7F, 0x7F, 6, 1, 0xF7]],
+  mmcRec: ["MMC Record", [0xF0, 0x7F, 0x7F, 6, 6, 0xF7]] };
+const BUTTONS = ["Play", "Stop", "Record"];
+function button(record, key) {
+  const data = MESSAGES[key][1], out = new Array(RECORD).fill(0);
+  [4, record[1], record[2], 0, 0, data.length, ...data].forEach((v, i) => { out[i] = v; });
+  return out;
+}
+const describe = record => record[0] + ": " + record.slice(6, 6 + record[5]).map(v => v.toString(16).padStart(2, "0")).join(" ");
 
 // ---- presets --------------------------------------------------------------------------------
 const RED = [255, 0, 0], ORANGE = [255, 100, 0], YELLOW = [255, 220, 0], GREEN = [0, 255, 0],
@@ -91,7 +107,8 @@ function apply(preset, notes, ch, colors, ccs) {
   preset.knobs.forEach((k, i) => Object.assign(k, { kind: CC, ch: 1, num: ccs[i], min: 0, max: 127 }));
 }
 const PROFILES = {
-  shrubDrums: ["SHRUB drums", pre => apply(pre,
+  shrubDrums: ["SHRUB drums", pre => (pre.buttons = [button(pre.buttons[0], "start"),
+    button(pre.buttons[1], "stop"), pre.buttons[2]], apply)(pre,
     [36, 38, 42, 46, 35, 40, 39, 37, 41, 47, 56, 49, 43, 45, 48, 50], 10,
     [RED, ORANGE, YELLOW, YELLOW, RED, ORANGE, ORANGE, ORANGE,
      GREEN, GREEN, CYAN, PURPLE, GREEN, GREEN, GREEN, GREEN],
@@ -203,6 +220,13 @@ if (typeof document !== "undefined") {
       box.style.borderTopColor = hex(p.rgb);
       $("pads").append(box);
     }
+    $("buttons").replaceChildren(el("tr", {}, ...["Button", "Now holds (kind: bytes)", "Change to"].map(t => el("th", {}, t))),
+      ...edited.buttons.map((record, i) => {
+        const to = el("select", { onchange: e => { edited.buttons[i] = button(record, e.target.value); draw(); } },
+          el("option", { value: "" }, "leave as it is"),
+          ...Object.entries(MESSAGES).map(([key, [label]]) => el("option", { value: key }, label)));
+        return el("tr", {}, el("td", {}, BUTTONS[i]), el("td", {}, describe(record)), el("td", {}, to));
+      }));
     $("knobs").replaceChildren(el("tr", {}, ...["Bank", "Knob", "CC", "Channel"].map(t => el("th", {}, t))),
       ...edited.knobs.map((k, i) => el("tr", {}, el("td", {}, i < 8 ? "A" : "B"), el("td", {}, String(i % 8 + 1)),
         el("td", {}, number(k, "num", 0, 127)), el("td", {}, number(k, "ch", 1, 16)))));
@@ -281,7 +305,7 @@ if (typeof document !== "undefined") {
   for (const [key, [label]] of Object.entries(PROFILES)) $("profile").append(el("option", { value: key }, label));
 }
 if (typeof module !== "undefined")
-  module.exports = { decode, encode, isSector, frame, unframe, flash, PROFILES, BASE, SECTOR, PRESET };
+  module.exports = { decode, encode, isSector, frame, unframe, flash, PROFILES, BASE, SECTOR, PRESET, button };
 </script>
 </body>
 </html>
