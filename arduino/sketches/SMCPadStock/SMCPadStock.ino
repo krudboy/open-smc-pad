@@ -17,6 +17,7 @@
 enum { B_BT, B_PAD_BANK, B_KNOB_BANK, B_LEFT, B_RIGHT, B_PLAY, B_STOP, B_REC, B_SHIFT, B_REPEAT };
 
 static const uint8_t CH = 0;                         // MIDI channel 1
+static const uint8_t PAD_CH = 9;                     // pads: channel 10 (percussion)
 
 // ---------------------------------------------------------------- presets
 
@@ -82,14 +83,14 @@ static int padNote(int pad) {
 static void padNoteOn(int pad, uint8_t vel) {
   int note = sentNote[pad] >= 0 ? sentNote[pad] : padNote(pad);
   if (note < 0) return;
-  if (sentNote[pad] >= 0) noteOff(CH, note);
-  noteOn(CH, note, vel);
+  if (sentNote[pad] >= 0) noteOff(PAD_CH, note);
+  noteOn(PAD_CH, note, vel);
   sentNote[pad] = note;
 }
 
 static void padNoteOff(int pad) {
   if (sentNote[pad] >= 0) {
-    noteOff(CH, sentNote[pad]);
+    noteOff(PAD_CH, sentNote[pad]);
     sentNote[pad] = -1;
   }
 }
@@ -441,7 +442,7 @@ static void aftertouch() {
     if (!held[pad] || sentNote[pad] < 0 || now - lastAftertouchAt[pad] < 20) continue;
     uint8_t level = pressureToLevel(SMCPad.padPressure(pad));
     if (abs(level - lastAftertouch[pad]) < 2) continue;
-    midiSend(0xA0 | CH, sentNote[pad], level);
+    midiSend(0xA0 | PAD_CH, sentNote[pad], level);
     lastAftertouch[pad] = level;
     lastAftertouchAt[pad] = now;
   }
