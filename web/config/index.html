@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SMC-PAD config</title>
+<style>
+  :root { color-scheme: light dark; --line: #8885; }
+  body { font: 14px system-ui, sans-serif; max-width: 860px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 20px; } h2 { font-size: 15px; margin-top: 24px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+  input, select, button { font: inherit; }
+  input[type=number] { width: 4.5em; }
+  .pads { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .pad { border: 1px solid var(--line); border-top-width: 6px; border-radius: 6px; padding: 6px; }
+  .pad small { display: block; min-height: 1.4em; opacity: .75; }
+  .pad label { display: flex; justify-content: space-between; margin-top: 3px; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border-bottom: 1px solid var(--line); padding: 3px 6px; text-align: left; }
+  #status { min-height: 1.4em; font-weight: 600; }
+  .note { opacity: .75; }
+</style>
+</head>
+<body>
+<h1>SMC-PAD config</h1>
+<div class="row">
+  <button id="connect">Connect</button>
+  <label>Slot <select id="slot"></select></label>
+  <button id="read" disabled>Read from pad</button>
+  <button id="write" disabled>Write to pad</button>
+</div>
+<div id="status">Not connected. Use Chrome or Edge.</div>
+
+<div class="row">
+  <label>Preset for <select id="profile"></select></label>
+  <button id="load">Load preset</button>
+  <button id="export">Export JSON</button>
+  <label>Import <input type="file" id="import" accept=".json"></label>
+</div>
+<p class="note" id="about"></p>
+<div class="row">
+  <label>Name <input id="name" maxlength="11"></label>
+  <label><input type="checkbox" id="aftertouch"> Aftertouch</label>
+  <label><input type="checkbox" id="clock"> Send MIDI clock while playing</label>
+</div>
+
+<h2>Pads <select id="bank"><option value="0">Bank A</option><option value="1">Bank B</option></select></h2>
+<div class="pads" id="pads"></div>
+<h2>Knobs</h2>
+<table id="knobs"></table>
+<datalist id="ccs"></datalist>
+<h2>Buttons</h2>
+<table id="buttons"></table>
+
+<script>
+"use strict";
+// ---- layout <-> bytes (arduino/sketches/SMCPadStock/Layout.h) --------------------------------
+const SIZE = 162, VERSION = 1;
+const COLORS = [["off","#000"],["red","#f00"],["orange","#f80"],["yellow","#ee0"],
+                ["green","#0c0"],["cyan","#0cc"],["blue","#22f"],["purple","#d0d"]];
+const ACTIONS = ["Off", "CC (hold)", "Note (hold)", "Transport", "CC step"];
+const BUTTONS = ["<", ">", "Play", "Stop", "Rec"];
+
+function encode(l) {
+  const b = [VERSION, (l.aftertouch ? 1 : 0) | (l.clock ? 2 : 0),
+    ...l.pads.map(p => p.note), ...l.pads.map(p => p.ch - 1), ...l.pads.map(p => p.color),
+    ...l.knobs.map(k => k.cc), ...l.knobs.map(k => k.ch - 1)];
+  for (const a of l.buttons)
+    b.push(a.type, a.ch - 1, a.num, a.type === 4 ? (a.step < 0 ? 64 - a.step : a.step) : 0);
+  const name = [...l.name].slice(0, 11).map(c => c.charCodeAt(0) & 127);
+  while (name.length < 12) name.push(0);
+  b.push(...name);
+  if (b.length !== SIZE || b.some(v => !Number.isInteger(v) || v < 0 || v > 127))
+    throw new Error("a value is out of range (notes and CCs 0-127, channels 1-16, step -63 to 63)");
+  return b;
+}
+
+function decode(b) {
+  const at = (o, n) => b.slice(o, o + n);
+  const end = b.indexOf(0, 150);
+  return {
+    aftertouch: !!(b[1] & 1), clock: !!(b[1] & 2),
+    pads: at(2, 32).map((note, i) => ({ note, ch: b[34 + i] + 1, color: b[66 + i] })),
+    knobs: at(98, 16).map((cc, i) => ({ cc, ch: b[114 + i] + 1 })),
+    buttons: [0, 1, 2, 3, 4].map(i => {
+      const [type, ch, num, s] = at(130 + 4 * i, 4);
+      return { type, ch: ch + 1, num, step: s < 64 ? s : 64 - s };
+    }),
+    name: String.fromCharCode(...b.slice(150, end < 0 ? 162 : end)),
+  };
+}
+
+// ---- presets: one entry per target firmware; add yours here ----------------------------------
+const range = (n, f) => Array.from({ length: n }, (_, i) => f(i));
+const pads = (notes, ch, color) => notes.map((note, i) => ({ note, ch, color: typeof color === "function" ? color(i) : color }));
+const knobs = ccs => ccs.map(cc => ({ cc, ch: 1 }));
+const cc = num => ({ type: 1, ch: 1, num, step: 0 });
+const transport = num => ({ type: 3, ch: 1, num, step: 0 });
+const step = (num, by) => ({ type: 4, ch: 1, num, step: by });
+const off = () => ({ type: 0, ch: 1, num: 0, step: 0 });
+
+const SHRUB_DRUMS = { 35: "Kick 2", 36: "Kick 1", 37: "Rim", 38: "Snare 1", 39: "Clap", 40: "Snare 2",
+  41: "Lo tom", 42: "Closed hat", 43: "Lo tom", 44: "Closed hat", 45: "Lo tom", 46: "Open hat",
+  47: "Hi tom", 48: "Hi tom", 49: "FM perc", 50: "Hi tom", 51: "FM perc", 52: "FM perc", 53: "FM perc",
+  55: "FM perc", 56: "Cowbell", 57: "FM perc", 59: "FM perc" };
+const SHRUB_CC = {
+  5: "Glide", 7: "Preset level", 12: "Bass level", 13: "Bass glide", 14: "Sequence select",
+  15: "Drum pattern", 16: "Macro 1", 17: "Macro 2", 18: "Macro 3", 19: "Macro 4",
+  20: "WT pos A", 21: "WT pos B", 22: "Warp amount A", 23: "Warp amount B", 24: "Level A",
+  25: "Level B", 26: "Sub level", 27: "Noise level", 28: "Detune A", 29: "Detune B",
+  30: "Blend A", 31: "Filter mix", 64: "Sustain", 70: "Filter drive", 71: "Resonance",
+  72: "Env 1 release", 73: "Env 1 attack", 74: "Cutoff", 75: "Env 1 decay", 76: "LFO 1 rate",
+  77: "LFO 2 rate", 78: "Env 1 sustain", 79: "Fat", 80: "Env 2 to cutoff", 81: "Env 2 attack",
+  82: "Env 2 decay", 83: "Env 2 sustain", 85: "Env 2 release", 86: "LFO 3 rate", 87: "LFO 4 rate",
+  89: "Bass wave", 90: "Hyper mix", 91: "Reverb mix", 92: "Distortion mix", 93: "Chorus mix",
+  94: "Delay mix", 95: "Phaser mix", 102: "Flanger mix", 103: "Compressor mix",
+  104: "Distortion drive", 105: "Delay feedback", 106: "Reverb size", 107: "Reverb decay",
+  108: "FX filter cutoff", 109: "FX filter res", 110: "FX filter mix", 111: "EQ gain 1",
+  112: "EQ gain 2", 113: "Arp rate", 114: "Arp gate", 115: "Bass cut", 116: "Bass res",
+  117: "Bass env", 118: "Bass decay", 119: "Bass accent", 120: "All notes off",
+  121: "Reset controllers", 123: "All notes off" };
+
+const PROFILES = {
+  shrub: {
+    label: "SHRUB (shrub.audio)", drums: SHRUB_DRUMS, cc: SHRUB_CC,
+    about: "Drums on channel 10, synth on channel 1. Play/Stop send MIDI Start/Stop plus clock. " +
+      "< > step the sequence (CC 14); Rec steps to the next drum pattern (CC 15). " +
+      "CC numbers are SHRUB's factory map. While playing, SHRUB follows the pad's tempo " +
+      "(120 BPM; hold Note Repeat and turn knob 3 to change it).",
+    layout: () => ({
+      name: "SHRUB", aftertouch: true, clock: true,
+      pads: [
+        ...pads([36, 38, 42, 46, 35, 40, 39, 37, 41, 47, 56, 49], 10, i => [1, 2, 3, 3, 1, 2, 2, 2, 4, 4, 5, 7][i]),
+        ...pads([48, 51, 55, 58], 1, 6),
+        ...pads(range(16, i => 48 + i), 1, 6),
+      ],
+      knobs: knobs([16, 17, 18, 19, 74, 71, 70, 7, 73, 75, 78, 72, 91, 94, 92, 93]),
+      buttons: [step(14, -5), step(14, 5), transport(0), transport(2), step(15, 10)],
+    }),
+  },
+  fm1open: {
+    label: "FM1 Open (m-vave/fm1_open)", drums: {}, cc: {},
+    about: "Bank A plays channel 10 (track 8), bank B channel 1 (track 1). The drum pad note numbers " +
+      "are unverified: they are inside the FM1 SDK. FM1 Open does not document knob CC input. " +
+      "Set SYNC on the FM-1 to external to follow Play/Stop.",
+    layout: () => ({
+      name: "FM1 Open", aftertouch: false, clock: true,
+      pads: [...pads(range(16, i => 36 + i), 10, 2), ...pads(range(16, i => 48 + i), 1, 5)],
+      knobs: knobs(range(16, i => 30 + i)),
+      buttons: [off(), off(), transport(0), transport(2), transport(1)],
+    }),
+  },
+  factory: {
+    label: "Factory-style", drums: {}, cc: {},
+    about: "Notes 36-67 on channel 10, CC 30-45 on the knobs, CC 25-29 on the buttons.",
+    layout: () => ({
+      name: "Factory", aftertouch: true, clock: false,
+      pads: [...pads(range(16, i => 36 + i), 10, 6), ...pads(range(16, i => 52 + i), 10, 3)],
+      knobs: knobs(range(16, i => 30 + i)),
+      buttons: [25, 26, 27, 28, 29].map(cc),
+    }),
+  },
+};
+
+// ---- page -------------------------------------------------------------------------------------
+if (typeof document !== "undefined") {
+  const $ = id => document.getElementById(id);
+  let layout = PROFILES.shrub.layout(), profile = PROFILES.shrub, out = null, waiting = null;
+
+  const say = t => { $("status").textContent = t; };
+  const el = (tag, props = {}, ...kids) => {
+    const e = Object.assign(document.createElement(tag), props);
+    e.append(...kids);
+    return e;
+  };
+  const number = (obj, key, min, max, after) => el("input", { type: "number", min, max, value: obj[key],
+    onchange: e => { obj[key] = Number(e.target.value); after && after(); } });
+  const ccInput = k => { const e = number(k, "cc", 0, 127, draw); e.setAttribute("list", "ccs"); return e; };
+  const select = (obj, key, names, after) => {
+    const s = el("select", { onchange: e => { obj[key] = Number(e.target.value); after && after(); } },
+      ...names.map((n, i) => el("option", { value: i }, n)));
+    s.value = obj[key];
+    return s;
+  };
+  const noteName = n => ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"][n % 12] + (Math.floor(n / 12) - 1);
+  const padHint = p => (p.ch === 10 && profile.drums[p.note]) || noteName(p.note);
+
+  function draw() {
+    $("name").value = layout.name;
+    $("aftertouch").checked = layout.aftertouch;
+    $("clock").checked = layout.clock;
+    $("about").textContent = profile.about;
+    const bank = Number($("bank").value);
+    $("pads").replaceChildren();
+    for (let row = 3; row >= 0; row--) for (let col = 0; col < 4; col++) {   // pad 1 bottom-left
+      const i = row * 4 + col, p = layout.pads[bank * 16 + i];
+      const box = el("div", { className: "pad" },
+        el("b", {}, "Pad " + (i + 1)), el("small", {}, padHint(p)),
+        el("label", {}, "Note", number(p, "note", 0, 127, draw)),
+        el("label", {}, "Ch", number(p, "ch", 1, 16, draw)),
+        el("label", {}, "Light", select(p, "color", COLORS.map(c => c[0]), draw)));
+      box.style.borderTopColor = (COLORS[p.color] || COLORS[0])[1];
+      $("pads").append(box);
+    }
+    $("ccs").replaceChildren(...Object.entries(profile.cc).map(([v, t]) => el("option", { value: v, label: t })));
+    $("knobs").replaceChildren(el("tr", {}, ...["Bank", "Knob", "CC", "Channel", "Controls"].map(t => el("th", {}, t))),
+      ...layout.knobs.map((k, i) => el("tr", {},
+        el("td", {}, i < 8 ? "A" : "B"), el("td", {}, String(i % 8 + 1)),
+        el("td", {}, ccInput(k)), el("td", {}, number(k, "ch", 1, 16)),
+        el("td", {}, profile.cc[k.cc] || ""))));
+    $("buttons").replaceChildren(el("tr", {}, ...["Button", "Action", "Channel", "CC / note", "Step"].map(t => el("th", {}, t))),
+      ...layout.buttons.map((a, i) => el("tr", {},
+        el("td", {}, BUTTONS[i]), el("td", {}, select(a, "type", ACTIONS, draw)),
+        el("td", {}, a.type === 1 || a.type === 2 || a.type === 4 ? number(a, "ch", 1, 16) : ""),
+        el("td", {}, a.type === 3 ? select(a, "num", ["Start", "Continue", "Stop"]) : a.type ? number(a, "num", 0, 127) : ""),
+        el("td", {}, a.type === 4 ? number(a, "step", -63, 63) : ""))));
+  }
+
+  function onMessage(e) {
+    const d = [...e.data];
+    if (d[0] !== 0xF0 || d[1] !== 0x7D || d[2] !== 0x53 || d[3] !== 0x4D || !waiting) return;
+    if (d[4] === waiting.reply) { const w = waiting; waiting = null; w.done(d.slice(5, -1)); }
+  }
+
+  function ask(command, reply) {
+    return new Promise((done, fail) => {
+      if (!out) return fail(new Error("not connected"));
+      waiting = { reply, done };
+      out.send([0xF0, 0x7D, 0x53, 0x4D, ...command, 0xF7]);
+      setTimeout(() => { if (waiting && waiting.done === done) { waiting = null; fail(new Error("the pad did not answer")); } }, 2000);
+    });
+  }
+
+  const run = fn => async () => { try { await fn(); } catch (e) { say("Failed: " + e.message); } };
+
+  $("connect").onclick = run(async () => {
+    const midi = await navigator.requestMIDIAccess({ sysex: true });
+    const find = ports => [...ports.values()].find(p => p.name.includes("SMC-PAD"));
+    const input = find(midi.inputs);
+    out = find(midi.outputs);
+    if (!input || !out) throw new Error("no SMC-PAD found: plug it in over USB and switch it on");
+    input.onmidimessage = onMessage;
+    const [version, preset] = await ask([0x01], 0x41);
+    if (version !== VERSION) throw new Error("the pad's layout version is " + version);
+    $("read").disabled = $("write").disabled = false;
+    say("Connected. The pad is on preset " + (preset + 1) + ".");
+  });
+  $("write").onclick = run(async () => {
+    const slot = Number($("slot").value);
+    const [, ok] = await ask([0x03, slot, ...encode(layout)], 0x43);
+    say(ok ? "Written. The pad switched to preset " + (slot + 3) + "." : "The pad rejected or could not save the layout.");
+  });
+  $("read").onclick = run(async () => {
+    const slot = Number($("slot").value);
+    const [, ok, ...bytes] = await ask([0x02, slot], 0x42);
+    if (!ok) return say("Preset " + (slot + 3) + " is empty.");
+    layout = decode(bytes);
+    draw();
+    say("Read preset " + (slot + 3) + ".");
+  });
+  $("load").onclick = () => { profile = PROFILES[$("profile").value]; layout = profile.layout(); draw(); say("Loaded " + profile.label + ". Write to pad to use it."); };
+  $("bank").onchange = draw;
+  $("name").onchange = e => { layout.name = e.target.value; };
+  $("aftertouch").onchange = e => { layout.aftertouch = e.target.checked; };
+  $("clock").onchange = e => { layout.clock = e.target.checked; };
+  $("export").onclick = () => {
+    const a = el("a", { download: (layout.name || "layout") + ".json",
+      href: URL.createObjectURL(new Blob([JSON.stringify(layout, null, 1)], { type: "application/json" })) });
+    a.click();
+  };
+  $("import").onchange = run(async () => {
+    const data = JSON.parse(await $("import").files[0].text());
+    layout = decode(encode(data));
+    draw();
+    say("Imported.");
+  });
+  for (let s = 0; s < 6; s++) $("slot").append(el("option", { value: s }, "Preset " + (s + 3) + " (SHIFT + pad " + (s + 3) + ")"));
+  for (const [key, p] of Object.entries(PROFILES)) $("profile").append(el("option", { value: key }, p.label));
+  draw();
+}
+if (typeof module !== "undefined") module.exports = { PROFILES, encode, decode };
+</script>
+</body>
+</html>

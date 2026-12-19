@@ -1,7 +1,7 @@
 // The SMC-PAD's stock behaviour as a sketch (docs/stock-behaviour.md), on USB-MIDI and
 // BLE-MIDI at once:
 //   - presets (SHIFT + pads 1-8): 1 Performance (notes, CCs), 2 DAW (Mackie Control),
-//     3-8 Performance for now (editable later from the browser editor)
+//     3-8 custom layouts from web/config/index.html (Performance until written)
 //   - PAD BANK / KNOB BANK: second bank; SHIFT + pads 9-12 velocity curve, 13/14 transpose,
 //     15/16 pad page (16 notes) down/up, 15+16 back to the default page
 //   - note repeat: hold NOTE REPEAT and play pads (with latch: NOTE REPEAT toggles);
@@ -12,6 +12,7 @@
 #include <SMCPad.h>
 #include "Settings.h"
 #include "Midi.h"
+#include "Layout.h"
 
 // buttons and their LEDs, in panel order
 enum { B_BT, B_PAD_BANK, B_KNOB_BANK, B_LEFT, B_RIGHT, B_PLAY, B_STOP, B_REC, B_SHIFT, B_REPEAT };
@@ -35,10 +36,14 @@ static const uint8_t dawTransportNote[5] = {46, 47, 94, 93, 95};  // bank < >, p
 static const uint8_t dawVpotCC = 16;                 // V-pots 1-8: CC 16-23, relative
 
 static bool isDaw() { return settings.preset == PRESET_DAW; }
+static bool isCustom() { return layoutLoaded; }
 
 // ---------------------------------------------------------------- state
 
 static bool padBank, knobBank;
+static uint8_t sentChannel[16];
+static uint8_t stepValue[128];                       // ACT_CC_STEP positions
+static bool transportOn;                             // a custom button sent start / continue
 static bool held[16];
 static uint8_t heldVelocity[16];
 static int8_t sentNote[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
@@ -75,6 +80,10 @@ static int pressureToLevel(int raw) {                // 0..127
 
 static int padNote(int pad) {
   if (isDaw()) return dawPadNote[pad] + (padBank ? 4 : 0);
+  if (isCustom()) {
+    int n = layout.padNote[(padBank ? 16 : 0) + pad] + settings.transpose;
+    return n >= 0 && n <= 127 ? n : -1;
+  }
   int page = min(settings.page + (padBank ? 1 : 0), 7);
   int note = 4 + 16 * page + pad + settings.transpose;
   return note >= 0 && note <= 127 ? note : -1;
@@ -83,14 +92,15 @@ static int padNote(int pad) {
 static void padNoteOn(int pad, uint8_t vel) {
   int note = sentNote[pad] >= 0 ? sentNote[pad] : padNote(pad);
   if (note < 0) return;
-  if (sentNote[pad] >= 0) noteOff(PAD_CH, note);
-  noteOn(PAD_CH, note, vel);
+  if (sentNote[pad] >= 0) noteOff(sentChannel[pad], note);
+  else sentChannel[pad] = isCustom() ? layout.padChannel[(padBank ? 16 : 0) + pad] : PAD_CH;
+  noteOn(sentChannel[pad], note, vel);
   sentNote[pad] = note;
 }
 
 static void padNoteOff(int pad) {
   if (sentNote[pad] >= 0) {
-    noteOff(PAD_CH, sentNote[pad]);
+    noteOff(sentChannel[pad], sentNote[pad]);
     sentNote[pad] = -1;
   }
 }
@@ -134,6 +144,8 @@ static void repeatFire() {
 // one MIDI clock (24 per quarter note), internal or external
 static void clockTick() {
   clockCount++;
+  if (isCustom() && (layout.flags & LAYOUT_CLOCK_OUT) && transportOn && !externalClockAlive())
+    midiSend(0xF8);
   if (!nrActive()) return;
   uint8_t grid = rateClocks[settings.rate];
   if (clockCount % grid) return;
@@ -165,10 +177,63 @@ static void clockRun() {
   }
 }
 
+static uint8_t sysex[sizeof(Layout) + 8];
+static uint16_t sysexLength;
+
+static void sysexHandle(const uint8_t *m, int n) {   // without F0 / F7
+  if (n < 4 || m[0] != 0x7D || m[1] != 0x53 || m[2] != 0x4D) return;
+  static uint8_t reply[sizeof(Layout) + 8] = {0x7D, 0x53, 0x4D};
+  int slot = n > 4 ? m[4] : 0;
+  if (m[3] == 0x01) {
+    reply[3] = 0x41; reply[4] = LAYOUT_VERSION; reply[5] = settings.preset;
+    sysexReply(reply, 6);
+  } else if (m[3] == 0x02 && n == 5 && slot < LAYOUT_SLOTS) {
+    static Layout stored;
+    bool ok = layoutRead(slot, stored);
+    reply[3] = 0x42; reply[4] = slot; reply[5] = ok;
+    if (ok) memcpy(reply + 6, &stored, sizeof(Layout));
+    sysexReply(reply, ok ? 6 + sizeof(Layout) : 6);
+  } else if (m[3] == 0x03 && slot < LAYOUT_SLOTS) {
+    static Layout incoming;
+    bool ok = n == (int)(5 + sizeof(Layout));
+    if (ok) {
+      memcpy(&incoming, m + 5, sizeof(Layout));
+      ok = layoutValid(incoming);
+    }
+    if (ok) {
+      for (int p = 0; p < 16; p++) { latched[p] = false; padNoteOff(p); }
+      EEPROM.put(LAYOUT_EEPROM + slot * sizeof(Layout), incoming);
+      ok = EEPROM.commit();
+      settings.preset = LAYOUT_FIRST_PRESET + slot;
+      layoutSelect(settings.preset);
+      transportOn = false;
+      settingsChanged();
+      needShow = true;
+    }
+    reply[3] = 0x43; reply[4] = slot; reply[5] = ok;
+    sysexReply(reply, 6);
+  }
+}
+
+// true when the packet was part of a SysEx message
+static bool sysexPacket(const midiEventPacket_t &p) {
+  uint8_t cin = p.header & 0x0F;
+  if (cin < 4 || cin > 7 || (cin == 5 && p.byte1 != 0xF7)) return false;
+  const uint8_t b[3] = {p.byte1, p.byte2, p.byte3};
+  int count = cin == 4 ? 3 : cin - 4;
+  for (int i = 0; i < count; i++) {
+    if (b[i] == 0xF0) sysexLength = 0;
+    else if (b[i] == 0xF7) { sysexHandle(sysex, sysexLength); sysexLength = 0; }
+    else if (sysexLength < sizeof(sysex)) sysex[sysexLength++] = b[i];
+  }
+  return true;
+}
+
 static void midiIn() {
-  for (int i = 0; i < 32; i++) {
+  for (int i = 0; i < 96; i++) {
     midiEventPacket_t p = midiRead();
     if (p.header == 0) return;
+    if (sysexPacket(p)) continue;
     switch (p.byte1) {
       case 0xF8:
         if (settings.sync) {
@@ -243,6 +308,10 @@ static uint32_t padLedColor(int pad) {
     bright |= mackieLed[(dawPadNote[pad] + (padBank ? 4 : 0)) & 0x7F];
     return bright ? scale(c, 1, 2) : scale(c, 1, 16);
   }
+  if (isCustom()) {
+    uint32_t p = palette[layout.padColor[(padBank ? 16 : 0) + pad]];
+    return bright ? scale(p, 1, 2) : scale(p, 1, 16);
+  }
   uint32_t c = pageColor[min(settings.page + (padBank ? 1 : 0), 7)];
   return bright ? scale(c, 1, 2) : scale(c, 1, 16);
 }
@@ -274,7 +343,7 @@ static void showButtonLeds() {
   bool low = lowBattery() && blink;
   SMCPad.buttonLed(B_LEFT, SMCPad.button(B_LEFT) || low);
   SMCPad.buttonLed(B_RIGHT, SMCPad.button(B_RIGHT) || low);
-  SMCPad.buttonLed(B_PLAY, SMCPad.button(B_PLAY) || (isDaw() ? mackieLed[94] : externalRunning && settings.sync));
+  SMCPad.buttonLed(B_PLAY, SMCPad.button(B_PLAY) || (isDaw() ? mackieLed[94] : transportOn || (externalRunning && settings.sync)));
   SMCPad.buttonLed(B_STOP, SMCPad.button(B_STOP));
   SMCPad.buttonLed(B_REC, SMCPad.button(B_REC) || (isDaw() && mackieLed[95]));
   SMCPad.buttonLed(B_SHIFT, SMCPad.button(B_SHIFT));
@@ -314,6 +383,8 @@ static void onPadPress(int pad, int velocity) {
     if (pad < 8) {
       for (int p = 0; p < 16; p++) padNoteOff(p);
       settings.preset = pad;
+      layoutSelect(pad);
+      transportOn = false;
     } else if (pad < 12) {
       settings.curve = pad - 8;
     } else if (pad == 12) {
@@ -351,8 +422,34 @@ static void onPadRelease(int pad) {
   if (!gateOffAt[pad] || !nrActive()) padNoteOff(pad);
 }
 
+static void customButton(int index, bool down) {
+  const ButtonAction &a = layout.button[index];
+  switch (a.type) {
+    case ACT_CC: cc(a.channel, a.number, down ? 127 : 0); break;
+    case ACT_NOTE:
+      if (down) noteOn(a.channel, a.number, 127);
+      else noteOff(a.channel, a.number);
+      break;
+    case ACT_REALTIME:
+      if (!down) break;
+      if (a.number < 2) { nextInternalUs = micros(); clockCount = 0; }
+      transportOn = a.number < 2;
+      midiSend(a.number == 0 ? 0xFA : a.number == 1 ? 0xFB : 0xFC);
+      break;
+    case ACT_CC_STEP: {
+      if (!down) break;
+      int delta = a.step < 64 ? a.step : -(a.step - 64);
+      stepValue[a.number] = constrain(stepValue[a.number] + delta, 0, 127);
+      cc(a.channel, a.number, stepValue[a.number]);
+      break;
+    }
+  }
+}
+
 static void transport(int index, bool down) {
-  if (isDaw()) {
+  if (isCustom()) {
+    customButton(index, down);
+  } else if (isDaw()) {
     if (down) noteOn(CH, dawTransportNote[index], 127);
     else noteOff(CH, dawTransportNote[index]);
   } else {
@@ -430,19 +527,21 @@ static void onKnob(int knob, int delta) {
   int nv = constrain(v + delta, 0, 127);
   if (nv == v) return;
   v = nv;
-  cc(CH, perfKnobCC[bank] + knob, v);
+  if (isCustom()) cc(layout.knobChannel[bank * 8 + knob], layout.knobCc[bank * 8 + knob], v);
+  else cc(CH, perfKnobCC[bank] + knob, v);
 }
 
 // ---------------------------------------------------------------- aftertouch
 
 static void aftertouch() {
   if (!settings.aftertouch || isDaw() || nrActive()) return;
+  if (isCustom() && !(layout.flags & LAYOUT_AFTERTOUCH)) return;
   uint32_t now = millis();
   for (int pad = 0; pad < 16; pad++) {
     if (!held[pad] || sentNote[pad] < 0 || now - lastAftertouchAt[pad] < 20) continue;
     uint8_t level = pressureToLevel(SMCPad.padPressure(pad));
     if (abs(level - lastAftertouch[pad]) < 2) continue;
-    midiSend(0xA0 | PAD_CH, sentNote[pad], level);
+    midiSend(0xA0 | sentChannel[pad], sentNote[pad], level);
     lastAftertouch[pad] = level;
     lastAftertouchAt[pad] = now;
   }
@@ -453,6 +552,7 @@ static void aftertouch() {
 void setup() {
   trsBegin();
   settingsLoad();
+  layoutSelect(settings.preset);
   SMCPad.onPadPress(onPadPress);
   SMCPad.onPadRelease(onPadRelease);
   SMCPad.onButtonPress(onButtonPress);
