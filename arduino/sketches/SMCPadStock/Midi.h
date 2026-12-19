@@ -1,13 +1,15 @@
-// MIDI out to every connected port (USB, and BLE when a host listens), MIDI in from both.
+// MIDI out to every connected port (USB, the TRS jack, and BLE when a host listens), MIDI in from both.
 #pragma once
 #include <MIDIUSB.h>
 #include <BLEMIDI.h>
+#include "TrsMidi.h"
 
 static bool bleStarted;
 
 static void midiSend(uint8_t status, uint8_t d1 = 0, uint8_t d2 = 0) {
   MidiUSB.sendMIDI({(uint8_t)(status >> 4), status, d1, d2});
   MidiUSB.flush();
+  trsSend(status, d1, d2);
   if (bleStarted && BLEMIDI.connected()) BLEMIDI.send(status, d1, d2);
 }
 

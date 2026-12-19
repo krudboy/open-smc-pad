@@ -450,6 +450,7 @@ static void aftertouch() {
 // ---------------------------------------------------------------- main
 
 void setup() {
+  trsBegin();
   settingsLoad();
   SMCPad.onPadPress(onPadPress);
   SMCPad.onPadRelease(onPadRelease);
