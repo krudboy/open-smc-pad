@@ -203,11 +203,11 @@ static void sysexHandle(const uint8_t *m, int n) {   // without F0 / F7
     if (ok) {
       for (int p = 0; p < 16; p++) { latched[p] = false; padNoteOff(p); }
       EEPROM.put(LAYOUT_EEPROM + slot * sizeof(Layout), incoming);
-      ok = EEPROM.commit();
       settings.preset = LAYOUT_FIRST_PRESET + slot;
+      EEPROM.put(0, settings);                       // now: survives an immediate power-off
+      ok = EEPROM.commit();
       layoutSelect(settings.preset);
       transportOn = false;
-      settingsChanged();
       needShow = true;
     }
     reply[3] = 0x43; reply[4] = slot; reply[5] = ok;

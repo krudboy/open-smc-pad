@@ -98,6 +98,9 @@ const cc = num => ({ type: 1, ch: 1, num, step: 0 });
 const transport = num => ({ type: 3, ch: 1, num, step: 0 });
 const step = (num, by) => ({ type: 4, ch: 1, num, step: by });
 const off = () => ({ type: 0, ch: 1, num: 0, step: 0 });
+const chromatic = (first, ch, color) =>                      // 16 semitones, C pads red
+  pads(range(16, i => first + i), ch, i => (first + i) % 12 === 0 ? 1 : color);
+const shrubButtons = () => [step(14, -5), step(14, 5), transport(0), transport(2), step(15, 10)];
 
 const SHRUB_DRUMS = { 35: "Kick 2", 36: "Kick 1", 37: "Rim", 38: "Snare 1", 39: "Clap", 40: "Snare 2",
   41: "Lo tom", 42: "Closed hat", 43: "Lo tom", 44: "Closed hat", 45: "Lo tom", 46: "Open hat",
@@ -122,20 +125,42 @@ const SHRUB_CC = {
 
 const PROFILES = {
   shrub: {
-    label: "SHRUB (shrub.audio)", drums: SHRUB_DRUMS, cc: SHRUB_CC,
+    label: "SHRUB drums (shrub.audio)", drums: SHRUB_DRUMS, cc: SHRUB_CC,
     about: "Drums on channel 10, synth on channel 1. Play/Stop send MIDI Start/Stop plus clock. " +
       "< > step the sequence (CC 14); Rec steps to the next drum pattern (CC 15). " +
       "CC numbers are SHRUB's factory map. While playing, SHRUB follows the pad's tempo " +
       "(120 BPM; hold Note Repeat and turn knob 3 to change it).",
     layout: () => ({
-      name: "SHRUB", aftertouch: true, clock: true,
+      name: "SHRUB drums", aftertouch: true, clock: true,
       pads: [
         ...pads([36, 38, 42, 46, 35, 40, 39, 37, 41, 47, 56, 49], 10, i => [1, 2, 3, 3, 1, 2, 2, 2, 4, 4, 5, 7][i]),
         ...pads([48, 51, 55, 58], 1, 6),
         ...pads(range(16, i => 48 + i), 1, 6),
       ],
       knobs: knobs([16, 17, 18, 19, 74, 71, 70, 7, 73, 75, 78, 72, 91, 94, 92, 93]),
-      buttons: [step(14, -5), step(14, 5), transport(0), transport(2), step(15, 10)],
+      buttons: shrubButtons(),
+    }),
+  },
+  shrubKeys: {
+    label: "SHRUB keys (synth note lanes)", drums: {}, cc: SHRUB_CC,
+    about: "Plays the synth on channel 1: C3 to D#4 on bank A, E4 to G5 on bank B (C pads are red). " +
+      "Knobs and buttons as in SHRUB drums. Records into the selected note lane.",
+    layout: () => ({
+      name: "SHRUB keys", aftertouch: true, clock: true,
+      pads: [...chromatic(48, 1, 6), ...chromatic(64, 1, 5)],
+      knobs: knobs([16, 17, 18, 19, 74, 71, 70, 7, 73, 75, 78, 72, 91, 94, 92, 93]),
+      buttons: shrubButtons(),
+    }),
+  },
+  shrubBass: {
+    label: "SHRUB bass (BASS lane)", drums: {}, cc: SHRUB_CC,
+    about: "Set BASS CH to 2 on the FM-1 (GLOBAL, MIDI IN): it is off by default. Bank A starts at C2. " +
+      "Hit a pad hard for accent. Bank A knobs: cutoff, resonance, envelope, decay, accent, glide, level, wave.",
+    layout: () => ({
+      name: "SHRUB bass", aftertouch: false, clock: true,
+      pads: [...chromatic(36, 2, 4), ...chromatic(52, 2, 3)],
+      knobs: knobs([115, 116, 117, 118, 119, 13, 12, 89, 16, 17, 18, 19, 91, 94, 92, 103]),
+      buttons: shrubButtons(),
     }),
   },
   fm1open: {
