@@ -108,7 +108,7 @@ function apply(preset, notes, ch, colors, ccs) {
 }
 const PROFILES = {
   shrubDrums: ["SHRUB drums", pre => (pre.buttons = [button(pre.buttons[0], "start"),
-    button(pre.buttons[1], "stop"), pre.buttons[2]], apply)(pre,
+    button(pre.buttons[1], "stop"), button(pre.buttons[2], "mmcRec")], apply)(pre,
     [36, 38, 42, 46, 35, 40, 39, 37, 41, 47, 56, 49, 43, 45, 48, 50], 10,
     [RED, ORANGE, YELLOW, YELLOW, RED, ORANGE, ORANGE, ORANGE,
      GREEN, GREEN, CYAN, PURPLE, GREEN, GREEN, GREEN, GREEN],
