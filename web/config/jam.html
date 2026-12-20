@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>emvavenator: Maschine JAM live view</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 13px system-ui, sans-serif; background: #15161a; color: #ddd; max-width: 980px; margin: 16px auto; padding: 0 12px; }
+  h1 { font-size: 19px; } h2 { font-size: 14px; margin: 14px 0 6px; }
+  a { color: #8cf; }
+  button, select { font: inherit; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0; }
+  #status { font-weight: 600; }
+  svg { width: 100%; max-width: 760px; height: auto; user-select: none; background: #24262d; border-radius: 14px; }
+  svg .shape { fill: #33363f; stroke: #777; stroke-width: 3; }
+  svg [data-id] { cursor: pointer; }
+  svg .synth .shape { stroke: #4aa3ff; } svg .drum .shape { stroke: #ff6b5e; } svg .bass .shape { stroke: #ffc533; }
+  svg .seen .shape { stroke: #5c5; stroke-width: 7; }
+  svg .on .shape { fill: #2a7fff; stroke: #fff; }
+  svg .learning .shape { stroke: #fc3; stroke-width: 8; stroke-dasharray: 14 9; }
+  svg .dim { opacity: .35; }
+  svg text { fill: #ddd; text-anchor: middle; font: 24px system-ui, sans-serif; pointer-events: none; }
+  svg .level { fill: #8cf; pointer-events: none; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  pre { background: #0e0f12; border: 1px solid #333; border-radius: 6px; padding: 8px; height: 200px; overflow: auto; margin: 0; font-size: 12px; }
+  #faults li { color: #fc6; margin-bottom: 3px; }
+  @media (max-width: 720px) { .cols { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>emvavenator suite · Maschine JAM live view (SHRUB template)</h1>
+<p><a href="fm1.html">FM-1 live view</a> · <a href="smcpad.html">SMC-PAD live view</a> · <a href="monitor.html">SMK-25 live view</a> · <a href="pocket.html">Pocket live view</a></p>
+<div class="row">
+  <button id="connect">Connect</button>
+  <label>Input <select id="input"></select></label>
+  <span id="status">Not connected. Use Chrome or Edge.</span>
+</div>
+<div class="row">
+  <label><input type="checkbox" id="learn"> MIDI learn: click a control, then use it</label>
+  <button id="forget">Forget learned</button>
+  <button id="export">Export learned</button>
+  <button id="reset">Reset test marks</button>
+</div>
+<svg id="device" viewBox="30 90 1710 1425" role="img" aria-label="Maschine JAM top view"></svg>
+<p><small>Outlines: blue synth, red drums, amber bass. Green: heard from. Filled: held or just used. Dimmed controls
+are switched off in the SHRUB template. If nothing arrives, put the JAM in MIDI mode (SHIFT + headphones button).</small></p>
+<div class="cols">
+  <div><h2>Possible faults</h2><ul id="faults"><li>None so far.</li></ul></div>
+  <div><h2>What the JAM sends</h2><pre id="log"></pre></div>
+</div>
+
+<script>
+"use strict";
+// ---- the SHRUB template's map (host/jam_shrub.py): no page code here -------------------------
+const NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+const noteName = n => NAMES[n % 12] + (Math.floor(n / 12) - 1);
+const DRUMS = [[36,38,42,46], [35,40,39,37], [41,47,56,49], [36,38,42,46]];      // bottom row first
+const STRIPS = [16,17,18,19,74,71,70,7];
+function pad(column, row) {                                  // column 0 left, row 0 top
+  if (row < 4) return { note: 48 + column + 5 * (3 - row), ch: 1, zone: "synth" };
+  const up = 7 - row;
+  return column < 4 ? { note: DRUMS[up][column], ch: 10, zone: "drum" } : { note: 36 + 4 * up + column - 4, ch: 2, zone: "bass" };
+}
+function signature(b) {                                      // a message's identity
+  const type = b[0] & 0xF0, ch = (b[0] & 15) + 1;
+  if (type === 0x90 || type === 0x80) return "note " + ch + " " + b[1];
+  if (type === 0xB0) return "cc " + ch + " " + b[1] + (b[1] === 14 || b[1] === 15 ? " " + b[2] : "");
+  return "other " + b[0] + " " + (b[1] ?? "");
+}
+function mapping() {                                         // signature -> ids (some notes sit on two pads)
+  const map = {};
+  const add = (sig, id) => (map[sig] ||= []).push(id);
+  for (let row = 0; row < 8; row++) for (let c = 0; c < 8; c++) { const p = pad(c, row); add("note " + p.ch + " " + p.note, "pad:" + c + ":" + row); }
+  for (let n = 0; n < 8; n++) {
+    add("cc 1 15 " + 10 * (n + 1), "scene:" + n);
+    add("cc 1 14 " + 5 * (n + 1), "group:" + n);
+    add("cc 1 " + STRIPS[n], "strip:" + n);
+  }
+  add("cc 1 91", "encoder");
+  add("cc 1 64", "foot"); add("cc 1 65", "foot");
+  return map;
+}
+function tracker() {
+  const held = new Map(), seen = new Set(), faults = new Map(), map = mapping();
+  let learned = {}, recent = [];
+  const fault = text => faults.set(text, (faults.get(text) || 0) + 1);
+  function handle(bytes, now) {
+    const b = [...bytes], type = b[0] & 0xF0;
+    if (b[0] >= 0xF0 || type === 0xA0 || type === 0xD0) return null;       // system messages, aftertouch
+    const sig = signature(b), ids = learned[sig] ? [learned[sig]] : map[sig] || [];
+    const down = type === 0x90 && b[2] > 0, up = type === 0x80 || (type === 0x90 && b[2] === 0);
+    recent = recent.filter(t => now - t < 1000);
+    recent.push(now);
+    if (recent.length === 200) fault("More than 200 messages in a second: a strip or loop may be flooding.");
+    if (down) {
+      if (held.has(sig)) fault("Note on twice with no note off: " + sig + " (the same note on two pads, or stuck).");
+      held.set(sig, { ids, at: now });
+    } else if (up && !held.delete(sig)) fault("Note off without a note on: " + sig + ".");
+    ids.forEach(id => seen.add(id));
+    if (!ids.length) fault("Not in the SHRUB template: " + sig + ". Is the template loaded? Or learn it.");
+    const value = down || up ? " vel " + b[2] : type === 0xB0 ? (b[1] === 14 || b[1] === 15 ? "" : " = " + b[2]) : "";
+    const text = (down ? "on  " : up ? "off " : "") + (down || up ? noteName(b[1]) + "  " : "") + sig + value + (ids.length ? "  → " + ids.join(", ") : "");
+    return { ids, down, up, value: b[2], text };
+  }
+  return {
+    handle, held, seen, faults,
+    stuck: now => [...held].filter(([, h]) => now - h.at > 10000).map(([sig]) => sig),
+    learn: (bytes, id) => { learned[signature(bytes)] = id; },
+    get learned() { return learned; },
+    setLearned: l => { learned = l || {}; },
+    reset: () => { held.clear(); seen.clear(); faults.clear(); },
+  };
+}
+if (typeof module !== "undefined") module.exports = { tracker, mapping };
+
+// ---- page ------------------------------------------------------------------------------------
+if (typeof document !== "undefined") {
+  const $ = id => document.getElementById(id);
+  const t = tracker(), lit = new Map(), level = {};
+  let midi = null, learning = null;
+  const say = s => { $("status").textContent = s; };
+  t.setLearned(JSON.parse(localStorage.getItem("jam-learned") || "{}"));
+  const svg = (tag, attrs = {}, ...kids) => {
+    const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    e.append(...kids);
+    return e;
+  };
+  const rect = (cx, cy, width, height) => svg("rect", { x: cx - width / 2, y: cy - height / 2, width, height, rx: 8, class: "shape" });
+  const text = (x, y, s) => svg("text", { x, y }, s);
+  const group = (id, ...kids) => { const g = svg("g", {}, ...kids); g.dataset.id = id; return g; };
+  const off = (cx, cy, name, width = 112, height = 56) => svg("g", { class: "dim" }, rect(cx, cy, width, height), text(cx, cy + 8, name));
+  const X = [342, 495, 649, 802, 955, 1108, 1262, 1415];
+
+  function draw() {
+    const parts = [];
+    X.forEach((x, n) => {
+      parts.push(group("scene:" + n, rect(x, 152, 112, 46), text(x, 160, "DR " + (n + 1))));
+      parts.push(group("group:" + n, rect(x, 918, 112, 62), text(x, 926, "ABCDEFGH"[n] + " · seq " + (n + 1))));
+      for (let row = 0; row < 8; row++) {
+        const p = pad(n, row), g = group("pad:" + n + ":" + row, rect(x, 256 + 78 * row, 112, 54), text(x, 264 + 78 * row, noteName(p.note)));
+        g.setAttribute("class", p.zone);
+        parts.push(g);
+      }
+      const v = level[n] || 0;
+      parts.push(group("strip:" + n, rect(x, 1184, 80, 342), svg("rect", { x: x - 34, y: 1346 - 324 * v / 127, width: 68, height: 10, class: "level" }),
+        text(x, 1040, "cc" + STRIPS[n])));
+    });
+    ["PLAY", "REC", "◀", "▶", "TEMPO", "GRID", "SOLO", "MUTE"].forEach((name, i) => parts.push(off(X[i], 1456, name)));
+    [["SONG", 151], ["STEP", 257], ["PAD MODE", 335], ["CLEAR", 412], ["DUPLICATE", 490], ["REPEAT", 918], ["MACRO", 1037],
+     ["LEVEL", 1104], ["AUX", 1171], ["CONTROL", 1270], ["AUTO", 1337], ["SHIFT", 1456]].forEach(([name, y]) => parts.push(off(127, y, name, 130, 52)));
+    [["BROWSE", 918], ["PERFORM", 1037], ["NOTES", 1104], ["LOCK", 1171], ["TUNE", 1270], ["SWING", 1337], ["SELECT", 1456]]
+      .forEach(([name, y]) => parts.push(off(1631, y, name, 130, 52)));
+    parts.push(off(1598, 486, "MST", 56, 44), off(1665, 486, "GRP", 56, 44), off(1598, 575, "IN1", 56, 44), off(1665, 575, "🎧", 56, 44));
+    for (let i = 0; i < 4; i++) parts.push(off([127, 75, 179, 127][i], [705, 757, 757, 809][i], "", 48, 52));
+    parts.push(group("encoder", svg("circle", { cx: 1631, cy: 756, r: 64, class: "shape" }), text(1631, 750, "cc91"),
+      text(1631, 782, level.encoder === undefined ? "" : String(level.encoder))));
+    parts.push(group("foot", rect(1631, 300, 150, 60), text(1631, 308, "FOOT")));
+    $("device").replaceChildren(...parts);
+    paint();
+  }
+  function paint() {
+    const now = performance.now(), active = new Set([...t.held.values()].flatMap(h => h.ids));
+    for (const [id, until] of lit) if (until > now) active.add(id); else lit.delete(id);
+    $("device").querySelectorAll("[data-id]").forEach(e => {
+      e.classList.toggle("on", active.has(e.dataset.id));
+      e.classList.toggle("seen", t.seen.has(e.dataset.id));
+      e.classList.toggle("learning", e.dataset.id === learning);
+    });
+    const stuck = t.stuck(now).map(sig => ["Held for more than 10 seconds: " + sig + " (stuck?)", 1]);
+    const list = [...t.faults, ...stuck].map(([s, n]) => Object.assign(document.createElement("li"), { textContent: s + (n > 1 ? " ×" + n : "") }));
+    $("faults").replaceChildren(...(list.length ? list : [Object.assign(document.createElement("li"), { textContent: "None so far." })]));
+  }
+  function incoming(e) {
+    const b = [...e.data], type = b[0] & 0xF0;
+    if (learning && b[0] < 0xF0 && type !== 0x80 && type !== 0xA0) {
+      t.learn(b, learning);
+      localStorage.setItem("jam-learned", JSON.stringify(t.learned));
+      say("Learned " + signature(b) + " for " + learning + ".");
+      learning = null;
+    }
+    const r = t.handle(b, performance.now());
+    if (!r) return;
+    const log = $("log");
+    log.textContent = (log.textContent + r.text + "\n").split("\n").slice(-300).join("\n");
+    log.scrollTop = log.scrollHeight;
+    for (const id of r.ids) {
+      if (!r.up) lit.set(id, performance.now() + 250);
+      const [kind, n] = id.split(":");
+      if (kind === "strip") level[n] = r.value;
+      if (id === "encoder") level.encoder = r.value;
+    }
+    if (r.ids.some(id => id === "encoder" || id.startsWith("strip"))) draw(); else paint();
+  }
+  function listen() {
+    for (const input of midi.inputs.values()) input.onmidimessage = input.id === $("input").value ? incoming : null;
+    say($("input").value ? "Listening to " + $("input").selectedOptions[0].textContent + "." : "No MIDI input: is the JAM on and NI's software running?");
+  }
+  function attach() {
+    const before = $("input").value, inputs = [...midi.inputs.values()];
+    $("input").replaceChildren(...inputs.map(p => Object.assign(document.createElement("option"), { value: p.id, textContent: p.name })));
+    const pick = inputs.find(p => p.id === before) || inputs.find(p => /maschine jam/i.test(p.name));
+    if (pick) $("input").value = pick.id;
+    listen();
+  }
+  $("connect").onclick = async () => {
+    try {
+      midi = await navigator.requestMIDIAccess();
+      midi.onstatechange = e => { if (e.port.connection !== "open") attach(); };
+      attach();
+    } catch (e) { say("Failed: " + e.message); }
+  };
+  $("input").onchange = listen;
+  $("device").onclick = e => {
+    const c = e.target.closest("[data-id]");
+    if (!c || !$("learn").checked) return;
+    learning = c.dataset.id;
+    say("Now use that control on the JAM...");
+    paint();
+  };
+  $("learn").onchange = () => { learning = null; paint(); };
+  $("forget").onclick = () => { t.setLearned({}); localStorage.removeItem("jam-learned"); say("Learned controls forgotten."); };
+  $("export").onclick = () => Object.assign(document.createElement("a"), { download: "jam-learned.json",
+    href: URL.createObjectURL(new Blob([JSON.stringify(t.learned, null, 1)])) }).click();
+  $("reset").onclick = () => { t.reset(); lit.clear(); $("log").textContent = ""; draw(); };
+  setInterval(paint, 300);
+  draw();
+}
+</script>
+</body>
+</html>
