@@ -40,6 +40,7 @@
   <label>Knob bank <select id="knobBank"><option value="0">A</option><option value="1">B</option></select></label>
   <label><input type="checkbox" id="learn"> MIDI learn: click a control, then use it</label>
   <button id="forget">Forget learned</button>
+  <button id="export">Export map</button>
   <button id="reset">Reset test marks</button>
 </div>
 <svg id="device" viewBox="20 20 2340 1530" role="img" aria-label="SMC-PAD top view"></svg>
@@ -283,6 +284,12 @@ if (typeof document !== "undefined") {
   };
   $("learn").onchange = () => { learning = null; paint(); };
   $("forget").onclick = () => { t.setLearned({}); localStorage.removeItem("smcpad-learned"); say("Learned controls forgotten."); };
+  $("export").onclick = () => {
+    const preset = Number($("preset").value);
+    const data = { preset: preset + 1, layout: layouts[preset] || null, learned: t.learned };
+    Object.assign(document.createElement("a"), { download: "smcpad-map.json",
+      href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)])) }).click();
+  };
   $("reset").onclick = () => { t.reset(); lit.clear(); $("log").textContent = ""; draw(); };
   ["1 Performance", "2 DAW", "3", "4", "5", "6", "7", "8"].forEach((name, i) =>
     $("preset").append(Object.assign(document.createElement("option"), { value: i, textContent: name })));
