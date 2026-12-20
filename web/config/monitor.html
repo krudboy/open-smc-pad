@@ -12,30 +12,24 @@
   button, select { font: inherit; }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0; }
   #status { font-weight: 600; }
-  #device { background: #24262c; border: 1px solid #444; border-radius: 12px; padding: 14px; }
-  .top { display: grid; grid-template-columns: 90px 1fr 1fr; gap: 14px; }
-  .strips { display: flex; gap: 8px; }
-  .strip { position: relative; width: 34px; height: 130px; background: #111; border: 1px solid #555; border-radius: 6px; }
-  .strip i { position: absolute; left: 0; right: 0; height: 6px; background: #8cf; border-radius: 3px; }
-  .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
-  .ctl { border: 1px solid #555; background: #1b1c21; cursor: pointer; text-align: center; user-select: none; }
-  .knob { border-radius: 50%; aspect-ratio: 1; display: flex; flex-direction: column; justify-content: center; }
-  .pad { border-radius: 7px; min-height: 56px; display: flex; flex-direction: column; justify-content: center; }
-  .btn { border-radius: 14px; padding: 5px 16px; }
-  .ctl small { opacity: .6; }
-  .seen { border-color: #5c5; }
-  .on { background: #2a7fff !important; border-color: #fff; color: #fff; }
-  .learning { outline: 3px dashed #fc3; }
-  .keys { display: flex; position: relative; height: 120px; margin-top: 14px; }
-  .white { flex: 1; background: #eee; color: #222; border: 1px solid #333; border-radius: 0 0 5px 5px;
-           display: flex; align-items: flex-end; justify-content: center; padding-bottom: 4px; cursor: pointer; }
-  .black { position: absolute; width: 4%; height: 62%; margin-left: -2%; background: #111; border: 1px solid #000;
-           border-radius: 0 0 4px 4px; z-index: 1; cursor: pointer; }
-  .white.seen { box-shadow: inset 0 -6px #5c5; } .black.seen { box-shadow: inset 0 -5px #5c5; }
+  svg { width: 100%; height: auto; user-select: none; background: #1d1f25; border-radius: 14px; }
+  svg .shape { fill: #24262d; stroke: #9a9ca5; stroke-width: 3; }
+  svg [data-id], svg [data-bank] { cursor: pointer; }
+  svg .seen .shape { stroke: #5c5; stroke-width: 6; }
+  svg .on .shape { fill: #2a7fff; stroke: #fff; }
+  svg .learning .shape { stroke: #fc3; stroke-width: 7; stroke-dasharray: 14 9; }
+  svg .dim { opacity: .4; }
+  svg .white .shape { fill: #eee; stroke: #333; }
+  svg .black .shape { fill: #111; stroke: #666; }
+  svg .white.on .shape, svg .black.on .shape { fill: #2a7fff; }
+  svg text { fill: #ccc; text-anchor: middle; font: 24px system-ui, sans-serif; pointer-events: none; }
+  svg .white text { fill: #333; }
+  svg .screen { fill: #9f9; font-size: 30px; }
+  svg .marker { fill: #8cf; pointer-events: none; }
   .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   pre { background: #0e0f12; border: 1px solid #333; border-radius: 6px; padding: 8px; height: 220px; overflow: auto; margin: 0; font-size: 12px; }
   #faults li { color: #fc6; margin-bottom: 3px; }
-  @media (max-width: 720px) { .top, .cols { grid-template-columns: 1fr; } }
+  @media (max-width: 720px) { .cols { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -55,25 +49,12 @@
   <button id="panic">All keys up</button>
 </div>
 
-<div id="device">
-  <div class="top">
-    <div class="strips">
-      <div><div class="strip" data-id="pitch"><i style="top:62px"></i></div>Pitch</div>
-      <div><div class="strip" data-id="mod"><i style="top:124px"></i></div>Mod</div>
-    </div>
-    <div>
-      <div class="row">Pads <select id="padBank"><option value="0">A</option><option value="1">B</option></select></div>
-      <div class="grid4" id="pads"></div>
-    </div>
-    <div>
-      <div class="row">Knobs <select id="knobBank"><option value="0">A</option><option value="1">B</option></select></div>
-      <div class="grid4" id="knobs"></div>
-    </div>
-  </div>
-  <div class="row" id="buttons"></div>
-  <div class="keys" id="keys"></div>
+<div class="row">
+  <label>Pads shown <select id="padBank"><option value="0">A</option><option value="1">B</option></select></label>
+  <label>Knobs shown <select id="knobBank"><option value="0">A</option><option value="1">B</option></select></label>
 </div>
-<p><small>Green edge: the control has been heard from. Bright: held or just moved.</small></p>
+<svg id="device" viewBox="40 10 1975 1110" role="img" aria-label="SMK-25 top view"></svg>
+<p><small>Green edge: the control has been heard from. Blue: held or just moved. Dimmed buttons send nothing, so they cannot light.</small></p>
 
 <div class="cols">
   <div><h2>Possible faults</h2><ul id="faults"><li>None so far.</li></ul></div>
@@ -190,43 +171,70 @@ if (typeof document !== "undefined") {
   const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
   t.setLearned(JSON.parse(localStorage.getItem("smk25-learned") || "{}"));
 
-  const control = (id, cls, ...kids) => {
-    const e = el("div", { className: "ctl " + cls }, ...kids);
-    e.dataset.id = id;
+  const svg = (tag, attrs = {}, ...kids) => {
+    const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    e.append(...kids);
     return e;
   };
+  const box = (x, y, width, height, rx = 12) => svg("rect", { x, y, width, height, rx, class: "shape" });
+  const text = (x, y, s, cls = "") => svg("text", { x, y, class: cls }, s);
+  const group = (id, ...kids) => { const g = svg("g", {}, ...kids); g.dataset.id = id; return g; };
+  const marker = { pitch: 253, mod: 404 };
+  let lastLine = "";
+  const BLACK_X = [246, 383, 597, 730, 863, 1076, 1214, 1420, 1558, 1694];
+
   function draw() {
     const preset = presets && presets[$("preset").value];
     t.setMap(mapping(preset));
     const pb = Number($("padBank").value) * 8, kb = Number($("knobBank").value) * 8;
-    $("pads").replaceChildren(...[4, 5, 6, 7, 0, 1, 2, 3].map(n => {
-      const i = pb + n, p = preset && preset.pads[i];
-      const e = control("pad:" + i, "pad", el("b", {}, "Pad " + (n + 1)), el("small", {}, p ? noteName(p.num) + " ch" + p.ch : ""));
-      if (p) e.style.borderBottom = "5px solid rgb(" + p.rgb + ")";
-      return e;
-    }));
-    $("knobs").replaceChildren(...Array.from({ length: 8 }, (_, n) => {
-      const i = kb + n, k = preset && preset.knobs[i];
-      return control("knob:" + i, "knob", el("b", {}, "K" + (n + 1)), el("small", {}, k ? "CC " + k.num : ""),
-        el("span", {}, angle["knob:" + i] === undefined ? "" : String(angle["knob:" + i])));
-    }));
-    $("buttons").replaceChildren(...["Play", "Stop", "Record"].map((name, i) => control("btn:" + i, "btn", name)),
-      control("sustain", "btn", "Sustain pedal"));
-    keyboard();
-    paint();
-  }
-  function keyboard() {
+    const parts = [box(54, 25, 1947, 1080, 48)];
+    for (const [id, x, name] of [["pitch", 125, "PITCH"], ["mod", 253, "MOD"]])
+      parts.push(group(id, box(x, 103, 100, 310, 18), svg("rect", { x: x + 8, y: marker[id] - 6, width: 84, height: 12, rx: 6, class: "marker" })),
+        text(x + 50, 95, name));
+    for (const [name, x] of [["OCT-", 135], ["OCT+", 257]])
+      parts.push(svg("g", { class: "dim" }, box(x, 444, 85, 48, 8), text(x + 42, 477, name)));
+    parts.push(box(420, 109, 154, 92, 14), text(497, 148, lastLine.slice(0, 9), "screen"), text(497, 186, lastLine.slice(9, 20), "screen"));
+
+    ["PLAY", "STOP", "REC", "BT", "ARP", "SC/CH", "KNOB-B", "PAD-B"].forEach((name, i) => {
+      const x = [620, 735, 850, 966][i % 4], y = i < 4 ? 101 : 173;
+      const parts_ = [box(x, y, 92, 48, 8), text(x + 46, y + 33, name)];
+      if (i < 3) return parts.push(group("btn:" + i, ...parts_));
+      const g = svg("g", { class: name.endsWith("-B") ? "" : "dim" }, ...parts_);
+      if (name.endsWith("-B")) g.dataset.bank = name === "PAD-B" ? "padBank" : "knobBank";
+      parts.push(g);
+    });
+
+    for (let n = 0; n < 8; n++) {                                  // knobs 1-4 above 5-8
+      const i = kb + n, k = preset && preset.knobs[i], x = [487, 651, 814, 978][n % 4], y = n < 4 ? 319 : 456;
+      const value = angle["knob:" + i];
+      parts.push(group("knob:" + i, svg("circle", { cx: x, cy: y, r: 49, class: "shape" }),
+        text(x, y - 2, "K" + (n + 1)), text(x, y + 26, value === undefined ? (k ? "cc" + k.num : "") : String(value))));
+    }
+    for (let n = 0; n < 8; n++) {                                  // pads 1-4 are the top row
+      const i = pb + n, p = preset && preset.pads[i], x = 1118 + 206 * (n % 4), y = n < 4 ? 95 : 301;
+      const pad = [text(x + 40, y - 12, "Pad " + (n + 1)), group("pad:" + i, box(x, y, 176, 176, 20),
+        text(x + 88, y + 80, p ? noteName(p.num) : ""), text(x + 88, y + 114, p ? "ch" + p.ch : ""))];
+      if (p) pad.push(svg("rect", { x: x + 20, y: y + 150, width: 136, height: 12, rx: 6, fill: "rgb(" + p.rgb + ")" }));
+      parts.push(...pad);
+    }
+    parts.push(group("sustain", box(430, 540, 200, 44, 20), text(530, 571, "SUSTAIN")));
+
     const notes = Array.from({ length: 25 }, (_, i) => t.base + i);
-    const white = notes.filter(n => !NOTE_NAMES[n % 12].includes("#"));
-    let whites = 0;
-    $("keys").replaceChildren(...notes.map(n => {
-      const black = NOTE_NAMES[n % 12].includes("#");
-      const e = el("div", { className: black ? "black" : "white" }, black ? "" : n % 12 === 0 ? noteName(n) : "");
-      if (black) e.style.left = (100 * whites / white.length) + "%"; else whites++;
-      e.dataset.id = "key:" + n;
-      return e;
-    }));
-    $("keys").dataset.base = t.base;
+    const isBlack = n => NOTE_NAMES[n % 12].includes("#");
+    notes.filter(n => !isBlack(n)).forEach((n, i) => {
+      const g = group("key:" + n, box(140 + 118.3 * i, 598, 116, 495, 10), text(198 + 118.3 * i, 1068, noteName(n)));
+      g.setAttribute("class", "white");
+      parts.push(g);
+    });
+    notes.filter(isBlack).forEach((n, i) => {
+      const g = group("key:" + n, box(BLACK_X[i] - 28, 598, 56, 298, 8));
+      g.setAttribute("class", "black");
+      parts.push(g);
+    });
+    $("device").replaceChildren(...parts);
+    $("device").dataset.base = t.base;
+    paint();
   }
   function paint() {
     const active = new Set([...t.held.values()].map(h => h.id));
@@ -255,6 +263,7 @@ if (typeof document !== "undefined") {
     }
     const r = t.handle(b, port, performance.now());
     if (!r) return;
+    lastLine = r.id || "";
     const log = $("log");
     log.textContent = (log.textContent + r.text + (port === "daw" ? "  [DAW port]" : "") + "\n").split("\n").slice(-300).join("\n");
     log.scrollTop = log.scrollHeight;
@@ -263,9 +272,11 @@ if (typeof document !== "undefined") {
       const [kind, n] = r.id.split(":");
       if (kind === "knob") { angle[r.id] = r.value; if ((n >= 8) !== ($("knobBank").value === "1")) $("knobBank").value = n >= 8 ? 1 : 0; }
       if (kind === "pad" && (n >= 8) !== ($("padBank").value === "1")) $("padBank").value = n >= 8 ? 1 : 0;
-      if (kind === "knob" || kind === "pad" || (kind === "key" && $("keys").dataset.base != t.base)) draw();
-      if (r.id === "pitch") document.querySelector('[data-id="pitch"] i').style.top = (124 - 124 * r.value / 16383) + "px";
-      if (r.id === "mod") document.querySelector('[data-id="mod"] i').style.top = (124 - 124 * r.value / 127) + "px";
+      if (kind === "knob" || kind === "pad" || kind === "key" || kind === "btn") draw();
+      if (r.id === "pitch" || r.id === "mod") {
+        marker[r.id] = 404 - 292 * r.value / (r.id === "mod" ? 127 : 16383);
+        draw();
+      }
     }
     paint();
     faults();
@@ -319,6 +330,8 @@ if (typeof document !== "undefined") {
   };
   $("preset").onchange = $("padBank").onchange = $("knobBank").onchange = draw;
   $("device").onclick = e => {
+    const bank = e.target.closest("[data-bank]");
+    if (bank) { const sel = $(bank.dataset.bank); sel.value = sel.value === "1" ? 0 : 1; return draw(); }
     const c = e.target.closest("[data-id]");
     if (!c || !$("learn").checked) return;
     learning = c.dataset.id;
