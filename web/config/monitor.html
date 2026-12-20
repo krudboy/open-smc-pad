@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>emvavenator: SMK-25 live view</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 13px system-ui, sans-serif; background: #15161a; color: #ddd; max-width: 980px; margin: 16px auto; padding: 0 12px; }
+  h1 { font-size: 19px; } h2 { font-size: 14px; margin: 14px 0 6px; }
+  a { color: #8cf; }
+  button, select { font: inherit; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0; }
+  #status { font-weight: 600; }
+  #device { background: #24262c; border: 1px solid #444; border-radius: 12px; padding: 14px; }
+  .top { display: grid; grid-template-columns: 90px 1fr 1fr; gap: 14px; }
+  .strips { display: flex; gap: 8px; }
+  .strip { position: relative; width: 34px; height: 130px; background: #111; border: 1px solid #555; border-radius: 6px; }
+  .strip i { position: absolute; left: 0; right: 0; height: 6px; background: #8cf; border-radius: 3px; }
+  .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
+  .ctl { border: 1px solid #555; background: #1b1c21; cursor: pointer; text-align: center; user-select: none; }
+  .knob { border-radius: 50%; aspect-ratio: 1; display: flex; flex-direction: column; justify-content: center; }
+  .pad { border-radius: 7px; min-height: 56px; display: flex; flex-direction: column; justify-content: center; }
+  .btn { border-radius: 14px; padding: 5px 16px; }
+  .ctl small { opacity: .6; }
+  .seen { border-color: #5c5; }
+  .on { background: #2a7fff !important; border-color: #fff; color: #fff; }
+  .learning { outline: 3px dashed #fc3; }
+  .keys { display: flex; position: relative; height: 120px; margin-top: 14px; }
+  .white { flex: 1; background: #eee; color: #222; border: 1px solid #333; border-radius: 0 0 5px 5px;
+           display: flex; align-items: flex-end; justify-content: center; padding-bottom: 4px; cursor: pointer; }
+  .black { position: absolute; width: 4%; height: 62%; margin-left: -2%; background: #111; border: 1px solid #000;
+           border-radius: 0 0 4px 4px; z-index: 1; cursor: pointer; }
+  .white.seen { box-shadow: inset 0 -6px #5c5; } .black.seen { box-shadow: inset 0 -5px #5c5; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  pre { background: #0e0f12; border: 1px solid #333; border-radius: 6px; padding: 8px; height: 220px; overflow: auto; margin: 0; font-size: 12px; }
+  #faults li { color: #fc6; margin-bottom: 3px; }
+  @media (max-width: 720px) { .top, .cols { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>emvavenator suite · SMK-25 live view</h1>
+<p><a href="smk25.html">SMK-25 config</a> · <a href="index.html">SMC-PAD config</a></p>
+<div class="row">
+  <button id="connect">Connect</button>
+  <button id="read" disabled>Read presets from keyboard</button>
+  <label>Preset <select id="preset"></select></label>
+  <span id="status">Not connected. Use Chrome or Edge.</span>
+</div>
+<div class="row">
+  <label><input type="checkbox" id="learn"> MIDI learn: click a control below, then move it on the keyboard</label>
+  <button id="forget">Forget learned</button>
+  <button id="export">Export map</button>
+  <button id="reset">Reset test marks</button>
+  <button id="panic">All keys up</button>
+</div>
+
+<div id="device">
+  <div class="top">
+    <div class="strips">
+      <div><div class="strip" data-id="pitch"><i style="top:62px"></i></div>Pitch</div>
+      <div><div class="strip" data-id="mod"><i style="top:124px"></i></div>Mod</div>
+    </div>
+    <div>
+      <div class="row">Pads <select id="padBank"><option value="0">A</option><option value="1">B</option></select></div>
+      <div class="grid4" id="pads"></div>
+    </div>
+    <div>
+      <div class="row">Knobs <select id="knobBank"><option value="0">A</option><option value="1">B</option></select></div>
+      <div class="grid4" id="knobs"></div>
+    </div>
+  </div>
+  <div class="row" id="buttons"></div>
+  <div class="keys" id="keys"></div>
+</div>
+<p><small>Green edge: the control has been heard from. Bright: held or just moved.</small></p>
+
+<div class="cols">
+  <div><h2>Possible faults</h2><ul id="faults"><li>None so far.</li></ul></div>
+  <div><h2>What the keyboard sends</h2><pre id="log"></pre></div>
+</div>
+
+<script src="smk25-core.js"></script>
+<script>
+"use strict";
+// ---- what a message means: no page code here, so it can be tested ----------------------------
+const NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+const noteName = n => NOTE_NAMES[n % 12] + (Math.floor(n / 12) - 1);
+const hexOf = bytes => [...bytes].map(v => v.toString(16).padStart(2, "0").toUpperCase()).join(" ");
+
+// a message's identity, ignoring its value
+function signature(b) {
+  if (b[0] >= 0xF0) return hexOf(b);
+  const type = b[0] & 0xF0, ch = (b[0] & 15) + 1;
+  if (type === 0x90 || type === 0x80) return "note " + ch + " " + b[1];
+  if (type === 0xB0) return "cc " + ch + " " + b[1];
+  if (type === 0xE0) return "pitch " + ch;
+  return "status " + b[0];
+}
+
+// signature -> control id, from a decoded preset
+function mapping(preset) {
+  const map = {};
+  if (!preset) return map;
+  preset.pads.forEach((p, i) => { map["note " + (p.kind === 0 ? p.ch : 1) + " " + p.num] = "pad:" + i; });
+  preset.knobs.forEach((k, i) => { map["cc " + k.ch + " " + k.num] = "knob:" + i; });
+  preset.buttons.forEach((r, i) => {
+    const sent = r[0] === 4 ? signature(r.slice(6, 6 + r[5])) : "note " + (r[1] + 1) + " " + r[2];
+    map[sent] = "btn:" + i;
+  });
+  return map;
+}
+
+function tracker() {
+  const held = new Map(), seen = new Set(), faults = new Map(), values = {};
+  let recent = [], base = 48, map = {}, learned = {};
+  const fault = text => faults.set(text, (faults.get(text) || 0) + 1);
+
+  function identify(b, port) {
+    const type = b[0] & 0xF0, sig = signature(b);
+    if (learned[sig]) return learned[sig];
+    // the DAW port (pads / buttons set to DAW) carries the same channel-1 notes as the keys
+    if (map[sig] && !(port !== "daw" && sig.startsWith("note 1 ") && map[sig].startsWith("pad:"))) return map[sig];
+    if (port === "daw" && map[sig]) return map[sig];
+    if (type === 0xE0) return "pitch";
+    if (type === 0xB0 && b[1] === 1) return "mod";
+    if (type === 0xB0 && b[1] === 64) return "sustain";
+    if ((type === 0x90 || type === 0x80) && (b[0] & 15) === 0 && port !== "daw") return "key:" + b[1];
+    return null;
+  }
+
+  function handle(bytes, port, now) {
+    const b = [...bytes];
+    if (b[0] === 0xF8 || b[0] === 0xFE) return null;                 // clock, active sensing
+    const type = b[0] & 0xF0;
+    const down = type === 0x90 && b[2] > 0, up = type === 0x80 || (type === 0x90 && b[2] === 0);
+    const id = identify(b, port);
+    recent = recent.filter(t => now - t < 1000);
+    recent.push(now);
+    if (recent.length === 200) fault("More than 200 messages in a second: a strip, knob or loop may be flooding.");
+    if (type === 0xB0 && (b[1] === 14 || b[1] === 15)) fault("CC " + b[1] + " was sent: on SHRUB that changes the sequence or drum pattern.");
+    if (type === 0xC0) fault("Program change " + (b[1] + 1) + " was sent: on SHRUB that changes the sound.");
+    if (!id && b[0] < 0xF0 && Object.keys(map).length) fault("Not in this preset's map: " + signature(b) + ". Pick the right preset, or learn it.");
+    const sig = signature(b), key = port === "daw" ? sig + " (DAW port)" : sig;
+    if (down) {
+      if (held.has(key)) fault("Note on twice with no note off: " + sig + " (doubled or stuck note).");
+      held.set(key, { id, at: now });
+      if (id && id.startsWith("key:")) {
+        while (b[1] < base) base -= 12;
+        while (b[1] > base + 24) base += 12;
+      }
+    } else if (up) {
+      if (!held.delete(key)) fault("Note off without a note on: " + sig + ".");
+    } else if (type === 0xB0 && id && id.startsWith("knob:")) {
+      if (values[id] !== undefined && Math.abs(values[id] - b[2]) > 20) fault("A knob jumped from " + values[id] + " to " + b[2] + " (" + sig + ").");
+      values[id] = b[2];
+    }
+    if (id) seen.add(id);
+    return { id, down, up, value: type === 0xE0 ? (b[1] | b[2] << 7) : b[2], text: describe(b) + (id ? "  → " + id : "") };
+  }
+
+  function describe(b) {
+    if (b[0] >= 0xF0) return { 0xFA: "Start", 0xFB: "Continue", 0xFC: "Stop" }[b[0]] || "SysEx / system " + hexOf(b);
+    const type = b[0] & 0xF0, ch = "ch" + ((b[0] & 15) + 1) + " ";
+    if (type === 0x90 || type === 0x80) return ch + (type === 0x90 && b[2] ? "note on  " : "note off ") + noteName(b[1]) + " (" + b[1] + ") vel " + b[2];
+    if (type === 0xB0) return ch + "CC " + b[1] + " = " + b[2];
+    if (type === 0xE0) return ch + "pitch " + ((b[1] | b[2] << 7) - 8192);
+    return ch + hexOf(b);
+  }
+
+  return {
+    handle, held, seen, faults,
+    stuck: now => [...held].filter(([, h]) => now - h.at > 10000).map(([sig]) => sig),
+    get base() { return base; },
+    setMap: m => { map = m; },
+    learn: (bytes, id) => { learned[signature(bytes)] = id; },
+    get learned() { return learned; },
+    setLearned: l => { learned = l || {}; },
+    reset: () => { held.clear(); seen.clear(); faults.clear(); for (const k in values) delete values[k]; },
+  };
+}
+if (typeof module !== "undefined") module.exports = { tracker, mapping, signature };
+
+// ---- page ------------------------------------------------------------------------------------
+if (typeof document !== "undefined") {
+  const $ = id => document.getElementById(id);
+  const t = tracker(), lit = new Map(), angle = {};
+  let reading = false, presets = null, midi = null, learning = null, privateOut = null, waiting = null;
+  const say = s => { $("status").textContent = s; };
+  const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+  t.setLearned(JSON.parse(localStorage.getItem("smk25-learned") || "{}"));
+
+  const control = (id, cls, ...kids) => {
+    const e = el("div", { className: "ctl " + cls }, ...kids);
+    e.dataset.id = id;
+    return e;
+  };
+  function draw() {
+    const preset = presets && presets[$("preset").value];
+    t.setMap(mapping(preset));
+    const pb = Number($("padBank").value) * 8, kb = Number($("knobBank").value) * 8;
+    $("pads").replaceChildren(...[4, 5, 6, 7, 0, 1, 2, 3].map(n => {
+      const i = pb + n, p = preset && preset.pads[i];
+      const e = control("pad:" + i, "pad", el("b", {}, "Pad " + (n + 1)), el("small", {}, p ? noteName(p.num) + " ch" + p.ch : ""));
+      if (p) e.style.borderBottom = "5px solid rgb(" + p.rgb + ")";
+      return e;
+    }));
+    $("knobs").replaceChildren(...Array.from({ length: 8 }, (_, n) => {
+      const i = kb + n, k = preset && preset.knobs[i];
+      return control("knob:" + i, "knob", el("b", {}, "K" + (n + 1)), el("small", {}, k ? "CC " + k.num : ""),
+        el("span", {}, angle["knob:" + i] === undefined ? "" : String(angle["knob:" + i])));
+    }));
+    $("buttons").replaceChildren(...["Play", "Stop", "Record"].map((name, i) => control("btn:" + i, "btn", name)),
+      control("sustain", "btn", "Sustain pedal"));
+    keyboard();
+    paint();
+  }
+  function keyboard() {
+    const notes = Array.from({ length: 25 }, (_, i) => t.base + i);
+    const white = notes.filter(n => !NOTE_NAMES[n % 12].includes("#"));
+    let whites = 0;
+    $("keys").replaceChildren(...notes.map(n => {
+      const black = NOTE_NAMES[n % 12].includes("#");
+      const e = el("div", { className: black ? "black" : "white" }, black ? "" : n % 12 === 0 ? noteName(n) : "");
+      if (black) e.style.left = (100 * whites / white.length) + "%"; else whites++;
+      e.dataset.id = "key:" + n;
+      return e;
+    }));
+    $("keys").dataset.base = t.base;
+  }
+  function paint() {
+    const active = new Set([...t.held.values()].map(h => h.id));
+    const now = performance.now();
+    for (const [id, until] of lit) if (until > now) active.add(id); else lit.delete(id);
+    document.querySelectorAll("[data-id]").forEach(e => {
+      const id = e.dataset.id;
+      e.classList.toggle("on", active.has(id));
+      e.classList.toggle("seen", t.seen.has(id));
+      e.classList.toggle("learning", id === learning);
+    });
+  }
+  function faults() {
+    const stuck = t.stuck(performance.now()).map(sig => ["Held for more than 10 seconds: " + sig + " (stuck?)", 1]);
+    const list = [...t.faults, ...stuck].map(([text, n]) => el("li", {}, text + (n > 1 ? " ×" + n : "")));
+    $("faults").replaceChildren(...(list.length ? list : [el("li", {}, "None so far.")]));
+  }
+
+  function incoming(e, port) {
+    const b = [...e.data];
+    if (learning && b[0] !== 0xF8 && b[0] !== 0xFE && (b[0] & 0xF0) !== 0x80) {
+      t.learn(b, learning);
+      localStorage.setItem("smk25-learned", JSON.stringify(t.learned));
+      say("Learned " + signature(b) + " for " + learning + ".");
+      learning = null;
+    }
+    const r = t.handle(b, port, performance.now());
+    if (!r) return;
+    const log = $("log");
+    log.textContent = (log.textContent + r.text + (port === "daw" ? "  [DAW port]" : "") + "\n").split("\n").slice(-300).join("\n");
+    log.scrollTop = log.scrollHeight;
+    if (r.id) {
+      if (!r.up) lit.set(r.id, performance.now() + 250);
+      const [kind, n] = r.id.split(":");
+      if (kind === "knob") { angle[r.id] = r.value; if ((n >= 8) !== ($("knobBank").value === "1")) $("knobBank").value = n >= 8 ? 1 : 0; }
+      if (kind === "pad" && (n >= 8) !== ($("padBank").value === "1")) $("padBank").value = n >= 8 ? 1 : 0;
+      if (kind === "knob" || kind === "pad" || (kind === "key" && $("keys").dataset.base != t.base)) draw();
+      if (r.id === "pitch") document.querySelector('[data-id="pitch"] i').style.top = (124 - 124 * r.value / 16383) + "px";
+      if (r.id === "mod") document.querySelector('[data-id="mod"] i').style.top = (124 - 124 * r.value / 127) + "px";
+    }
+    paint();
+    faults();
+  }
+
+  function attach() {
+    let heard = 0;
+    for (const input of midi.inputs.values()) {
+      if (!input.name.includes("SMK25") && !input.name.startsWith("SINCO Port")) continue;
+      if (input.name.includes("Private")) continue;              // same messages as Master
+      const port = input.name.includes("Master") ? "keys" : "daw";
+      input.onmidimessage = e => incoming(e, port);
+      heard++;
+    }
+    const byName = ports => [...ports.values()].find(p => p.name.includes("SMK25-Private"));
+    privateOut = byName(midi.outputs) || null;
+    const priv = byName(midi.inputs);
+    if (priv) priv.onmidimessage = e => {
+      const r = e.data[0] === 0xF0 && waiting && unframe([...e.data]);
+      if (r) { const w = waiting; waiting = null; w(r); }
+    };
+    $("read").disabled = !privateOut;
+    say(heard ? "Listening to the SMK-25." : "No SMK-25 yet: plug it in and switch it on.");
+  }
+
+  $("connect").onclick = async () => {
+    try {
+      midi = await navigator.requestMIDIAccess({ sysex: true });
+      midi.onstatechange = () => { attach(); if (!presets && privateOut) $("read").onclick(); };
+      attach();
+      if (privateOut) await $("read").onclick();
+    } catch (e) { say("Failed: " + e.message); }
+  };
+  $("read").onclick = async () => {
+    if (reading) return;
+    reading = true;
+    const send = (cmd, payload) => new Promise((done, fail) => {
+      waiting = done;
+      privateOut.send(frame(cmd, payload));
+      setTimeout(() => { if (waiting === done) { waiting = null; fail(new Error("the keyboard did not answer")); } }, 2000);
+    });
+    try {
+      say("Reading presets...");
+      const sector = await flash(send).read();                    // read only
+      if (!isSector(sector)) throw new Error("the settings are not laid out as expected");
+      presets = Array.from({ length: 8 }, (_, i) => decode(sector, i));
+      draw();
+      say("Presets read. Choose the one selected on the keyboard.");
+    } catch (e) { say("Failed: " + e.message); }
+    reading = false;
+  };
+  $("preset").onchange = $("padBank").onchange = $("knobBank").onchange = draw;
+  $("device").onclick = e => {
+    const c = e.target.closest("[data-id]");
+    if (!c || !$("learn").checked) return;
+    learning = c.dataset.id;
+    say("Now use that control on the keyboard...");
+    paint();
+  };
+  $("learn").onchange = () => { learning = null; paint(); };
+  $("forget").onclick = () => { t.setLearned({}); localStorage.removeItem("smk25-learned"); say("Learned controls forgotten."); };
+  $("export").onclick = () => {
+    const data = { preset: presets && presets[$("preset").value], learned: t.learned };
+    el("a", { download: "smk25-map.json", href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)])) }).click();
+  };
+  $("reset").onclick = () => { t.reset(); lit.clear(); draw(); faults(); $("log").textContent = ""; };
+  $("panic").onclick = () => { t.held.clear(); lit.clear(); paint(); faults(); };
+  for (let i = 0; i < 8; i++) $("preset").append(el("option", { value: i }, String(i + 1)));
+  setInterval(() => { paint(); faults(); }, 300);
+  $("preset").value = 2;
+  draw();
+}
+</script>
+</body>
+</html>
