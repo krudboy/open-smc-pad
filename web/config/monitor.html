@@ -190,11 +190,11 @@ if (typeof document !== "undefined") {
     const pb = Number($("padBank").value) * 8, kb = Number($("knobBank").value) * 8;
     const parts = [box(54, 25, 1947, 1080, 48)];
     for (const [id, x, name] of [["pitch", 125, "PITCH"], ["mod", 253, "MOD"]])
-      parts.push(group(id, box(x, 103, 100, 310, 18), svg("rect", { x: x + 8, y: marker[id] - 6, width: 84, height: 12, rx: 6, class: "marker" })),
+      parts.push(group(id, box(x, 103, 100, 310, 18), svg("rect", { x: x + 8, y: marker[id] - 6, width: 84, height: 12, rx: 6, class: "marker", id: "marker-" + id })),
         text(x + 50, 95, name));
     for (const [name, x] of [["OCT-", 135], ["OCT+", 257]])
       parts.push(svg("g", { class: "dim" }, box(x, 444, 85, 48, 8), text(x + 42, 477, name)));
-    parts.push(box(420, 109, 154, 92, 14), text(497, 148, lastLine.slice(0, 9), "screen"), text(497, 186, lastLine.slice(9, 20), "screen"));
+    parts.push(box(420, 109, 154, 92, 14), svg("text", { x: 497, y: 148, class: "screen", id: "line1" }, lastLine.slice(0, 9)), svg("text", { x: 497, y: 186, class: "screen", id: "line2" }, lastLine.slice(9, 20)));
 
     ["PLAY", "STOP", "REC", "BT", "ARP", "SC/CH", "KNOB-B", "PAD-B"].forEach((name, i) => {
       const x = [620, 735, 850, 966][i % 4], y = i < 4 ? 101 : 173;
@@ -209,7 +209,7 @@ if (typeof document !== "undefined") {
       const i = kb + n, k = preset && preset.knobs[i], x = [487, 651, 814, 978][n % 4], y = n < 4 ? 319 : 456;
       const value = angle["knob:" + i];
       parts.push(group("knob:" + i, svg("circle", { cx: x, cy: y, r: 49, class: "shape" }),
-        text(x, y - 2, "K" + (n + 1)), text(x, y + 26, value === undefined ? (k ? "cc" + k.num : "") : String(value))));
+        text(x, y - 2, "K" + (n + 1)), svg("text", { x, y: y + 26, "data-value": "knob:" + i }, value === undefined ? (k ? "cc" + k.num : "") : String(value))));
     }
     for (let n = 0; n < 8; n++) {                                  // pads 1-4 are the top row
       const i = pb + n, p = preset && preset.pads[i], x = 1118 + 206 * (n % 4), y = n < 4 ? 95 : 301;
@@ -237,6 +237,9 @@ if (typeof document !== "undefined") {
     paint();
   }
   function paint() {
+    for (const id of ["pitch", "mod"]) $("marker-" + id)?.setAttribute("y", marker[id] - 6);
+    $("device").querySelectorAll("[data-value]").forEach(e => { if (angle[e.dataset.value] !== undefined) e.textContent = angle[e.dataset.value]; });
+    if ($("line1")) { $("line1").textContent = lastLine.slice(0, 9); $("line2").textContent = lastLine.slice(9, 20); }
     const active = new Set([...t.held.values()].map(h => h.id));
     const now = performance.now();
     for (const [id, until] of lit) if (until > now) active.add(id); else lit.delete(id);
@@ -253,6 +256,26 @@ if (typeof document !== "undefined") {
     $("faults").replaceChildren(...(list.length ? list : [el("li", {}, "None so far.")]));
   }
 
+  // MIDI arrives far faster than the screen can redraw: collect, then draw once per frame
+  const logLines = [];
+  let queued = false, redraw = false;
+  function later(full) {
+    redraw ||= full;
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      const full = redraw;
+      redraw = false;
+      if (full) draw(); else paint();
+      faults();
+      if (logLines.length) {
+        const log = $("log");
+        log.textContent = (log.textContent + logLines.splice(0).join("")).split("\n").slice(-200).join("\n");
+        log.scrollTop = log.scrollHeight;
+      }
+    });
+  }
   function incoming(e, port) {
     const b = [...e.data];
     if (learning && b[0] !== 0xF8 && b[0] !== 0xFE && (b[0] & 0xF0) !== 0x80) {
@@ -264,22 +287,19 @@ if (typeof document !== "undefined") {
     const r = t.handle(b, port, performance.now());
     if (!r) return;
     lastLine = r.id || "";
-    const log = $("log");
-    log.textContent = (log.textContent + r.text + (port === "daw" ? "  [DAW port]" : "") + "\n").split("\n").slice(-300).join("\n");
-    log.scrollTop = log.scrollHeight;
+    logLines.push(r.text + (port === "daw" ? "  [DAW port]" : "") + "\n");
+    let full = false;
     if (r.id) {
       if (!r.up) lit.set(r.id, performance.now() + 250);
       const [kind, n] = r.id.split(":");
-      if (kind === "knob") { angle[r.id] = r.value; if ((n >= 8) !== ($("knobBank").value === "1")) $("knobBank").value = n >= 8 ? 1 : 0; }
-      if (kind === "pad" && (n >= 8) !== ($("padBank").value === "1")) $("padBank").value = n >= 8 ? 1 : 0;
-      if (kind === "knob" || kind === "pad" || kind === "key" || kind === "btn") draw();
+      if (kind === "knob") { angle[r.id] = r.value; if ((n >= 8) !== ($("knobBank").value === "1")) { $("knobBank").value = n >= 8 ? 1 : 0; full = true; } }
+      if (kind === "pad" && (n >= 8) !== ($("padBank").value === "1")) { $("padBank").value = n >= 8 ? 1 : 0; full = true; }
+      if (kind === "key" && Number($("device").dataset.base) !== t.base) full = true;
       if (r.id === "pitch" || r.id === "mod") {
         marker[r.id] = 404 - 292 * r.value / (r.id === "mod" ? 127 : 16383);
-        draw();
       }
     }
-    paint();
-    faults();
+    later(full);
   }
 
   function attach() {

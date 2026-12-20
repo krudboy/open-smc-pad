@@ -144,7 +144,7 @@ if (typeof document !== "undefined") {
         parts.push(g);
       }
       const v = level[n] || 0;
-      parts.push(group("strip:" + n, rect(x, 1184, 80, 342), svg("rect", { x: x - 34, y: 1346 - 324 * v / 127, width: 68, height: 10, class: "level" }),
+      parts.push(group("strip:" + n, rect(x, 1184, 80, 342), svg("rect", { x: x - 34, y: 1346 - 324 * v / 127, width: 68, height: 10, class: "level", id: "level" + n }),
         text(x, 1040, "cc" + STRIPS[n])));
     });
     ["PLAY", "REC", "◀", "▶", "TEMPO", "GRID", "SOLO", "MUTE"].forEach((name, i) => parts.push(off(X[i], 1456, name)));
@@ -155,12 +155,14 @@ if (typeof document !== "undefined") {
     parts.push(off(1598, 486, "MST", 56, 44), off(1665, 486, "GRP", 56, 44), off(1598, 575, "IN1", 56, 44), off(1665, 575, "🎧", 56, 44));
     for (let i = 0; i < 4; i++) parts.push(off([127, 75, 179, 127][i], [705, 757, 757, 809][i], "", 48, 52));
     parts.push(group("encoder", svg("circle", { cx: 1631, cy: 756, r: 64, class: "shape" }), text(1631, 750, "cc91"),
-      text(1631, 782, level.encoder === undefined ? "" : String(level.encoder))));
+      svg("text", { x: 1631, y: 782, id: "encoderValue" }, level.encoder === undefined ? "" : String(level.encoder))));
     parts.push(group("foot", rect(1631, 300, 150, 60), text(1631, 308, "FOOT")));
     $("device").replaceChildren(...parts);
     paint();
   }
   function paint() {
+    for (let n = 0; n < 8; n++) $("level" + n)?.setAttribute("y", 1346 - 324 * (level[n] || 0) / 127);
+    if (level.encoder !== undefined) $("encoderValue").textContent = level.encoder;
     const now = performance.now(), active = new Set([...t.held.values()].flatMap(h => h.ids));
     for (const [id, until] of lit) if (until > now) active.add(id); else lit.delete(id);
     $("device").querySelectorAll("[data-id]").forEach(e => {
@@ -172,6 +174,25 @@ if (typeof document !== "undefined") {
     const list = [...t.faults, ...stuck].map(([s, n]) => Object.assign(document.createElement("li"), { textContent: s + (n > 1 ? " ×" + n : "") }));
     $("faults").replaceChildren(...(list.length ? list : [Object.assign(document.createElement("li"), { textContent: "None so far." })]));
   }
+  // MIDI arrives far faster than the screen can redraw: collect, then draw once per frame
+  const logLines = [];
+  let queued = false, redraw = false;
+  function later(full) {
+    redraw ||= full;
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      const full = redraw;
+      redraw = false;
+      if (full) draw(); else paint();
+      if (logLines.length) {
+        const log = $("log");
+        log.textContent = (log.textContent + logLines.splice(0).join("")).split("\n").slice(-200).join("\n");
+        log.scrollTop = log.scrollHeight;
+      }
+    });
+  }
   function incoming(e) {
     const b = [...e.data], type = b[0] & 0xF0;
     if (learning && b[0] < 0xF0 && type !== 0x80 && type !== 0xA0) {
@@ -182,16 +203,14 @@ if (typeof document !== "undefined") {
     }
     const r = t.handle(b, performance.now());
     if (!r) return;
-    const log = $("log");
-    log.textContent = (log.textContent + r.text + "\n").split("\n").slice(-300).join("\n");
-    log.scrollTop = log.scrollHeight;
+    logLines.push(r.text + "\n");
     for (const id of r.ids) {
       if (!r.up) lit.set(id, performance.now() + 250);
       const [kind, n] = id.split(":");
       if (kind === "strip") level[n] = r.value;
       if (id === "encoder") level.encoder = r.value;
     }
-    if (r.ids.some(id => id === "encoder" || id.startsWith("strip"))) draw(); else paint();
+    later(false);
   }
   function listen() {
     for (const input of midi.inputs.values()) input.onmidimessage = input.id === $("input").value ? incoming : null;

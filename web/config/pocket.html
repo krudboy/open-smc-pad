@@ -143,6 +143,25 @@ if (typeof document !== "undefined") {
     const list = [...t.faults, ...stuck].map(([text, n]) => Object.assign(document.createElement("li"), { textContent: text + (n > 1 ? " ×" + n : "") }));
     $("faults").replaceChildren(...(list.length ? list : [Object.assign(document.createElement("li"), { textContent: "None so far." })]));
   }
+  // MIDI arrives far faster than the screen can redraw: collect, then draw once per frame
+  const logLines = [];
+  let queued = false, redraw = false;
+  function later(full) {
+    redraw ||= full;
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      const full = redraw;
+      redraw = false;
+      paint();
+      if (logLines.length) {
+        const log = $("log");
+        log.textContent = (log.textContent + logLines.splice(0).join("")).split("\n").slice(-200).join("\n");
+        log.scrollTop = log.scrollHeight;
+      }
+    });
+  }
   function incoming(e) {
     const b = [...e.data], type = b[0] & 0xF0;
     if (learning !== null && ((type === 0x90 && b[2] > 0) || type === 0xB0 || type === 0xC0)) {
@@ -154,10 +173,8 @@ if (typeof document !== "undefined") {
     const r = t.handle(b, performance.now());
     if (!r) return;
     if (r.pad !== null && !r.up) lit.set(r.pad, performance.now() + 250);
-    const log = $("log");
-    log.textContent = (log.textContent + r.text + "\n").split("\n").slice(-300).join("\n");
-    log.scrollTop = log.scrollHeight;
-    paint();
+    logLines.push(r.text + "\n");
+    later(false);
   }
   function listen() {
     for (const input of midi.inputs.values()) input.onmidimessage = input.id === $("input").value ? incoming : null;

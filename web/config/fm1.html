@@ -138,10 +138,26 @@ if (typeof document !== "undefined") {
     const g = panel.querySelector('[data-note="' + note + '"]');
     if (g) { g.classList.toggle("on", on); if (on) g.classList.add("seen"); }
   };
-  const log = text => {
-    $("log").textContent = ($("log").textContent + text + "\n").split("\n").slice(-200).join("\n");
-    $("log").scrollTop = $("log").scrollHeight;
-  };
+  // MIDI arrives far faster than the screen can redraw: collect, then draw once per frame
+  const logLines = [];
+  let queued = false, redraw = false;
+  function later(full) {
+    redraw ||= full;
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      const full = redraw;
+      redraw = false;
+      show();
+      if (logLines.length) {
+        const log = $("log");
+        log.textContent = (log.textContent + logLines.splice(0).join("")).split("\n").slice(-200).join("\n");
+        log.scrollTop = log.scrollHeight;
+      }
+    });
+  }
+  const log = text => { logLines.push(text + "\n"); later(false); };
 
   function incoming(e) {
     const m = read([...e.data]);
@@ -156,7 +172,7 @@ if (typeof document !== "undefined") {
     if (m.screen) screen[0] = m.screen;
     if (m.cc !== undefined) { const s = $("cc" + m.cc); if (s) { s.value = m.value; s.nextElementSibling.textContent = m.value; } }
     if (m.text) log("from FM-1: " + m.text);
-    show();
+    later(false);
   }
 
   function send(bytes) {
