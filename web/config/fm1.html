@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>emvavenator: FM-1 live view</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 13px system-ui, sans-serif; background: #15161a; color: #ddd; max-width: 1000px; margin: 16px auto; padding: 0 12px; }
+  h1 { font-size: 19px; } h2 { font-size: 14px; margin: 14px 0 6px; }
+  a { color: #8cf; }
+  button, select, input { font: inherit; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+  #status { font-weight: 600; }
+  svg { width: 100%; height: auto; user-select: none; }
+  svg .shape { fill: #202228; stroke: #c2186f; stroke-width: 3; }
+  svg .ctl { fill: #2a2d35; stroke: #777; stroke-width: 3; }
+  svg [data-note], svg [data-act] { cursor: pointer; }
+  svg .on .ctl { fill: #2a7fff; stroke: #fff; }
+  svg .seen .ctl { stroke: #5c5; }
+  svg .dim { opacity: .45; }
+  svg text { fill: #ccc; text-anchor: middle; font: 24px system-ui, sans-serif; pointer-events: none; }
+  svg #screen text { font-size: 30px; fill: #9f9; }
+  .cc { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 4px 14px; }
+  .cc label { display: grid; grid-template-columns: 90px 1fr 28px; gap: 6px; align-items: center; }
+  pre { background: #0e0f12; border: 1px solid #333; border-radius: 6px; padding: 8px; height: 180px; overflow: auto; margin: 0; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>emvavenator suite · FM-1 live view</h1>
+<p><a href="monitor.html">SMK-25 live view</a> · <a href="smk25.html">SMK-25 config</a> · <a href="index.html">SMC-PAD config</a></p>
+<div class="row">
+  <button id="connect">Connect</button>
+  <span id="status">Not connected. Use Chrome or Edge, with the FM-1 on USB.</span>
+</div>
+<svg id="panel" viewBox="30 90 1930 1150" role="img" aria-label="FM-1 front panel"></svg>
+<p><small>Lights show what the FM-1 sends (keys, and on SHRUB: CC 14/15 with CC OUT on, clock and Start/Stop).
+Clicking a key or PLAY sends to the FM-1. The dimmed knobs and buttons cannot be read or pressed over MIDI.</small></p>
+
+<h2>Send to the FM-1</h2>
+<div class="row">
+  <label>Keys send on channel <select id="channel"></select></label>
+  <span>Drums (channel 10):</span><span id="drums" class="row"></span>
+  <button id="panic">All notes off</button>
+</div>
+<div class="cc" id="ccs"></div>
+
+<h2>Messages</h2>
+<pre id="log"></pre>
+
+<script>
+"use strict";
+// ---- panel, in the coordinates of the 158.3 x 93.3 mm drawing --------------------------------
+const WHITE_X = [200, 306, 412, 518, 624, 731, 837, 943, 1049, 1155, 1262, 1368, 1474, 1580, 1686, 1793];
+const BLACK_X = [253, 359, 465, 678, 784, 996, 1102, 1209, 1421, 1527, 1739];
+const BLACK_LABEL = ["OP1", "OP2", "OP3", "OP4", "OP5", "OP6", "PIT", "GLO", "MONO", "POLY", ""];
+const FIRST_NOTE = 53;                                   // F3; the keys run to G5
+function keys() {                                        // 27 keys, left to right by pitch
+  let w = 0, b = 0;
+  return Array.from({ length: 27 }, (_, i) => {
+    const note = FIRST_NOTE + i, black = [1, 3, 6, 8, 10].includes(note % 12);
+    return black ? { note, black, x: BLACK_X[b], label: BLACK_LABEL[b++] } : { note, black, x: WHITE_X[w++], label: "" };
+  });
+}
+const KNOBS = [["MASTER", 208, 282], ["SELECT", 409, 282], ["PRESETS", 208, 480], ["ALGORITHM", 409, 480],
+  ["KNOB1", 1117, 282], ["KNOB2", 1330, 282], ["KNOB3", 1542, 282], ["KNOB4", 1754, 282]];
+const BUTTON_X = [1140, 1258, 1376, 1495, 1613, 1731];
+const BUTTONS = [["FX", "SEL", "ENV", "LFO", "EDIT", "GLO"], ["HOME", "SAVE", "ARP", "SEQ", "PLAY", "REC"]];
+
+const DRUMS = [["Kick 1", 36], ["Kick 2", 35], ["Snare 1", 38], ["Snare 2", 40], ["Clap", 39], ["Rim", 37],
+  ["Cl hat", 42], ["Op hat", 46], ["Lo tom", 41], ["Hi tom", 47], ["Cowbell", 56], ["FM perc", 49]];
+const CC = { 74: "Cutoff", 71: "Resonance", 70: "Drive", 7: "Level", 16: "Macro 1", 17: "Macro 2",
+  18: "Macro 3", 19: "Macro 4", 73: "Attack", 75: "Decay", 78: "Sustain", 72: "Release", 91: "Reverb",
+  94: "Delay", 92: "Distortion", 93: "Chorus", 14: "Sequence", 15: "Drum pat." };
+const NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+const noteName = n => NAMES[n % 12] + (Math.floor(n / 12) - 1);
+
+// ---- what an incoming message means (no page code, so it can be tested) ----------------------
+function read(b) {
+  if (b[0] === 0xF8) return { clock: true };
+  if (b[0] === 0xFA || b[0] === 0xFB) return { playing: true, text: b[0] === 0xFA ? "Start" : "Continue" };
+  if (b[0] === 0xFC) return { playing: false, text: "Stop" };
+  if (b[0] >= 0xF0) return null;
+  const type = b[0] & 0xF0, ch = "ch" + ((b[0] & 15) + 1) + " ";
+  if (type === 0x90 || type === 0x80) {
+    const down = type === 0x90 && b[2] > 0;
+    return { note: b[1], down, text: ch + noteName(b[1]) + (down ? " on " + b[2] : " off") };
+  }
+  if (type === 0xB0) {
+    if (b[1] === 14) return { screen: b[2] ? "SEQ " + (Math.floor((b[2] - 5) / 5) + 1) : "SEQ OFF", text: ch + "CC 14 = " + b[2] };
+    if (b[1] === 15) return { screen: b[2] >= 10 ? "DRUM " + Math.floor(b[2] / 10) : "DRUMS OFF", text: ch + "CC 15 = " + b[2] };
+    return { screen: (CC[b[1]] || "CC " + b[1]) + " " + b[2], cc: b[1], value: b[2], text: ch + "CC " + b[1] + " = " + b[2] };
+  }
+  if (type === 0xC0) return { screen: "PRESET " + (b[1] + 1), text: ch + "program " + (b[1] + 1) };
+  return { text: ch + [...b].join(" ") };
+}
+if (typeof module !== "undefined") module.exports = { keys, read };
+
+// ---- page ------------------------------------------------------------------------------------
+if (typeof document !== "undefined") {
+  const $ = id => document.getElementById(id);
+  const svg = (tag, attrs = {}, ...kids) => {
+    const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    e.append(...kids);
+    return e;
+  };
+  const rect = (x, y, width, height, rx, cls) => svg("rect", { x, y, width, height, rx, class: cls });
+  const label = (x, y, text) => svg("text", { x, y }, text);
+  let out = null, midi = null, clocks = [], screen = ["FM-1", "", ""], held = new Set();
+  const say = t => { $("status").textContent = t; };
+
+  const panel = $("panel");
+  panel.append(rect(62, 119, 1869, 1101, 100, "shape"), rect(539, 188, 449, 448, 60, "shape"),
+    rect(1056, 414, 761, 271, 36, "shape"), rect(159, 585, 300, 100, 20, "shape"), rect(117, 746, 1759, 419, 72, "shape"));
+  for (const [name, x, y] of KNOBS)
+    panel.append(svg("g", { class: "dim" }, svg("circle", { cx: x, cy: y, r: 41, class: "ctl" }), label(x, y - 68, name)));
+  [["OCT-", 236], ["OCT+", 381]].forEach(([name, x]) =>
+    panel.append(svg("g", { class: "dim" }, rect(x - 52, 605, 104, 58, 10, "ctl"), label(x, 643, name))));
+  BUTTONS.forEach((row, r) => row.forEach((name, c) => {
+    const x = BUTTON_X[c], y = r ? 608 : 490, play = name === "PLAY";
+    panel.append(svg("g", play ? { "data-act": "play", id: "play" } : { class: "dim" },
+      rect(x - 45, y - 45, 90, 90, 14, "ctl"), label(x, y + 9, name)));
+  }));
+  for (const k of keys()) {
+    const g = svg("g", { "data-note": k.note },
+      k.black ? rect(k.x - 41, 784, 82, 168, 41, "ctl") : rect(k.x - 41, 964, 82, 170, 41, "ctl"),
+      label(k.x, k.black ? 932 : 1112, k.label || (k.black ? "" : noteName(k.note))));
+    panel.append(g);
+  }
+  const lines = [0, 1, 2].map(i => label(763, 340 + i * 90, ""));
+  panel.append(svg("g", { id: "screen" }, ...lines));
+  const show = () => lines.forEach((t, i) => { t.textContent = screen[i]; });
+  const light = (note, on) => {
+    while (note < FIRST_NOTE) note += 12;        // OCT- / OCT+: show on the nearest keys
+    while (note > FIRST_NOTE + 26) note -= 12;
+    const g = panel.querySelector('[data-note="' + note + '"]');
+    if (g) { g.classList.toggle("on", on); if (on) g.classList.add("seen"); }
+  };
+  const log = text => {
+    $("log").textContent = ($("log").textContent + text + "\n").split("\n").slice(-200).join("\n");
+    $("log").scrollTop = $("log").scrollHeight;
+  };
+
+  function incoming(e) {
+    const m = read([...e.data]);
+    if (!m) return;
+    if (m.clock) {
+      clocks.push(e.timeStamp);
+      if (clocks.length > 48) clocks.shift();
+      if (clocks.length === 48) screen[2] = Math.round(60000 / ((clocks[47] - clocks[0]) / 47 * 24)) + " BPM";
+    }
+    if (m.playing !== undefined) { $("play").classList.toggle("on", m.playing); screen[1] = m.playing ? "PLAYING" : "STOPPED"; }
+    if (m.note !== undefined) { light(m.note, m.down); if (m.down) screen[0] = noteName(m.note); }
+    if (m.screen) screen[0] = m.screen;
+    if (m.cc !== undefined) { const s = $("cc" + m.cc); if (s) { s.value = m.value; s.nextElementSibling.textContent = m.value; } }
+    if (m.text) log("from FM-1: " + m.text);
+    show();
+  }
+
+  function send(bytes) {
+    if (!out) return say("Connect the FM-1 first.");
+    out.send(bytes);
+    const m = read(bytes);
+    if (m && m.text) log("to FM-1:   " + m.text);
+  }
+  const noteOn = (note, ch) => { send([0x90 | ch, note, 100]); held.add(ch * 128 + note); };
+  const noteOff = (note, ch) => { if (held.delete(ch * 128 + note)) send([0x80 | ch, note, 0]); };
+  const release = () => { for (const k of [...held]) { noteOff(k % 128, Math.floor(k / 128)); light(k % 128, false); } };
+
+  panel.addEventListener("pointerdown", e => {
+    const key = e.target.closest("[data-note]");
+    if (key) { const n = Number(key.dataset.note); noteOn(n, Number($("channel").value)); light(n, true); }
+    else if (e.target.closest("[data-act=play]")) {
+      const playing = $("play").classList.toggle("on");
+      send([playing ? 0xFA : 0xFC]);
+    }
+  });
+  addEventListener("pointerup", release);
+  addEventListener("blur", release);
+
+  for (let i = 0; i < 16; i++) $("channel").append(Object.assign(document.createElement("option"), { value: i, textContent: i + 1 }));
+  for (const [name, note] of DRUMS) {
+    const b = Object.assign(document.createElement("button"), { textContent: name });
+    b.addEventListener("pointerdown", () => noteOn(note, 9));
+    $("drums").append(b);
+  }
+  for (const [num, name] of Object.entries(CC)) {
+    const slider = Object.assign(document.createElement("input"), { type: "range", min: 0, max: 127, value: 0, id: "cc" + num });
+    const value = document.createElement("span");
+    slider.oninput = () => { value.textContent = slider.value; send([0xB0 | Number($("channel").value), Number(num), Number(slider.value)]); };
+    const l = document.createElement("label");
+    l.append(name, slider, value);
+    $("ccs").append(l);
+  }
+  $("panic").onclick = () => {
+    release();
+    for (let ch = 0; ch < 16; ch++) send([0xB0 | ch, 123, 0]);
+  };
+
+  function attach() {
+    const find = ports => [...ports.values()].find(p => /FM-?1|SHRUB/i.test(p.name));
+    const input = find(midi.inputs);
+    out = find(midi.outputs) || null;
+    if (input) input.onmidimessage = incoming;
+    say(input && out ? "Connected to " + out.name + "." : "No FM-1 found: plug it in over USB and switch it on.");
+  }
+  $("connect").onclick = async () => {
+    try {
+      midi = await navigator.requestMIDIAccess();
+      midi.onstatechange = attach;
+      attach();
+    } catch (e) { say("Failed: " + e.message); }
+  };
+  show();
+}
+</script>
+</body>
+</html>
