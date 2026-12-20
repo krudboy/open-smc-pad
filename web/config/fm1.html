@@ -31,6 +31,7 @@
 <p><a href="monitor.html">SMK-25 live view</a> · <a href="smk25.html">SMK-25 config</a> · <a href="index.html">SMC-PAD config</a> · <a href="pocket.html">SMC-PAD Pocket live view</a> · <a href="smcpad.html">SMC-PAD live view</a></p>
 <div class="row">
   <button id="connect">Connect</button>
+  <label>Forward to the FM-1 from <select id="thru"><option value="">nothing</option></select></label>
   <span id="status">Not connected. Use Chrome or Edge, with the FM-1 on USB.</span>
 </div>
 <svg id="panel" viewBox="30 90 1930 1150" role="img" aria-label="FM-1 front panel"></svg>
@@ -198,17 +199,29 @@ if (typeof document !== "undefined") {
     for (let ch = 0; ch < 16; ch++) send([0xB0 | ch, 123, 0]);
   };
 
+  function forward(e) {                          // another controller -> FM-1, through this page
+    if (e.data[0] !== 0xF0) send([...e.data]);
+  }
+  function route() {
+    for (const p of midi.inputs.values()) if (!/FM-?1|SHRUB/i.test(p.name)) p.onmidimessage = p.id === $("thru").value ? forward : null;
+  }
   function attach() {
+    const chosen = $("thru").value, others = [...midi.inputs.values()].filter(p => !/FM-?1|SHRUB/i.test(p.name));
+    $("thru").replaceChildren(...[{ id: "", name: "nothing" }, ...others].map(p =>
+      Object.assign(document.createElement("option"), { value: p.id, textContent: p.name })));
+    if (others.some(p => p.id === chosen)) $("thru").value = chosen;
+    route();
     const find = ports => [...ports.values()].find(p => /FM-?1|SHRUB/i.test(p.name));
     const input = find(midi.inputs);
     out = find(midi.outputs) || null;
     if (input) input.onmidimessage = incoming;
     say(input && out ? "Connected to " + out.name + "." : "No FM-1 found: plug it in over USB and switch it on.");
   }
+  $("thru").onchange = () => { release(); if (midi) route(); };
   $("connect").onclick = async () => {
     try {
       midi = await navigator.requestMIDIAccess();
-      midi.onstatechange = attach;
+      midi.onstatechange = e => { if (e.port.connection !== "open") attach(); };
       attach();
     } catch (e) { say("Failed: " + e.message); }
   };
