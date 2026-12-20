@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>emvavenator: SMC-PAD live view</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 13px system-ui, sans-serif; background: #15161a; color: #ddd; max-width: 980px; margin: 16px auto; padding: 0 12px; }
+  h1 { font-size: 19px; } h2 { font-size: 14px; margin: 14px 0 6px; }
+  a { color: #8cf; }
+  button, select { font: inherit; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0; }
+  #status { font-weight: 600; }
+  svg { width: 100%; height: auto; user-select: none; }
+  svg .shape { fill: #24262d; stroke: #9a9ca5; stroke-width: 4; }
+  svg [data-id], svg [data-bank] { cursor: pointer; }
+  svg .seen .shape { stroke: #5c5; stroke-width: 9; }
+  svg .on .shape { fill: #2a7fff; stroke: #fff; }
+  svg .learning .shape { stroke: #fc3; stroke-width: 10; stroke-dasharray: 18 12; }
+  svg .dim { opacity: .4; }
+  svg text { fill: #ccc; text-anchor: middle; font: 32px system-ui, sans-serif; pointer-events: none; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  pre { background: #0e0f12; border: 1px solid #333; border-radius: 6px; padding: 8px; height: 220px; overflow: auto; margin: 0; font-size: 12px; }
+  #faults li { color: #fc6; margin-bottom: 3px; }
+  @media (max-width: 720px) { .cols { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>emvavenator suite · SMC-PAD live view</h1>
+<p><a href="index.html">SMC-PAD config</a> · <a href="monitor.html">SMK-25 live view</a> · <a href="pocket.html">SMC-PAD Pocket live view</a> · <a href="fm1.html">FM-1 live view</a></p>
+<div class="row">
+  <button id="connect">Connect</button>
+  <label>Input <select id="input"></select></label>
+  <label>Preset <select id="preset"></select></label>
+  <span id="status">Not connected. Use Chrome or Edge.</span>
+</div>
+<div class="row">
+  <label>Pad bank <select id="padBank"><option value="0">A</option><option value="1">B</option></select></label>
+  <label>Knob bank <select id="knobBank"><option value="0">A</option><option value="1">B</option></select></label>
+  <label><input type="checkbox" id="learn"> MIDI learn: click a control, then use it</label>
+  <button id="forget">Forget learned</button>
+  <button id="reset">Reset test marks</button>
+</div>
+<svg id="device" viewBox="20 20 2340 1530" role="img" aria-label="SMC-PAD top view"></svg>
+<p><small>Green edge: heard from. Blue: held or just used. Dimmed buttons send nothing. In the Performance preset a
+pad lights whatever page it is on; a transposed pad may need learning.</small></p>
+<div class="cols">
+  <div><h2>Possible faults</h2><ul id="faults"><li>None so far.</li></ul></div>
+  <div><h2>What the pad sends</h2><pre id="log"></pre></div>
+</div>
+
+<script>
+"use strict";
+// ---- what the open firmware sends (SMCPadStock.ino): no page code here ----------------------
+const NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+const noteName = n => NAMES[n % 12] + (Math.floor(n / 12) - 1);
+const DAW_PAD = [24,25,26,27, 0,1,2,3, 8,9,10,11, 16,17,18,19];
+const BUTTONS = ["<", ">", "PLAY", "STOP", "REC"];
+const DEFAULT_PAGE = 2;
+
+function signature(b) {                                     // a message's identity, ignoring its value
+  const type = b[0] & 0xF0, ch = (b[0] & 15) + 1;
+  if (b[0] >= 0xF0) return "status " + b[0];
+  if (type === 0x90 || type === 0x80) return "note " + ch + " " + b[1];
+  if (type === 0xB0) return "cc " + ch + " " + b[1];
+  return "other " + b[0] + " " + b[1];
+}
+function layoutDecode(b) {                                  // the 162-byte custom layout (Layout.h)
+  return {
+    pads: Array.from({ length: 32 }, (_, i) => ({ num: b[2 + i], ch: b[34 + i] + 1, color: b[66 + i] })),
+    knobs: Array.from({ length: 16 }, (_, i) => ({ num: b[98 + i], ch: b[114 + i] + 1 })),
+    buttons: Array.from({ length: 5 }, (_, i) => ({ type: b[130 + 4 * i], ch: b[131 + 4 * i] + 1, num: b[132 + 4 * i] })),
+  };
+}
+// preset: 0 Performance, 1 DAW, 2..7 custom (Performance until a layout is written)
+function mapping(preset, layout) {
+  const map = {};
+  const custom = preset >= 2 && layout;
+  for (let i = 0; i < 32; i++) {
+    const n = custom ? layout.pads[i].num : preset === 1 ? DAW_PAD[i % 16] + (i > 15 ? 4 : 0) : 4 + 16 * (DEFAULT_PAGE + (i >> 4)) + (i % 16);
+    const sig = "note " + (custom ? layout.pads[i].ch : 10) + " " + n;
+    if (!map[sig]) map[sig] = "pad:" + i;
+  }
+  for (let i = 0; i < 16; i++) {
+    const sig = custom ? "cc " + layout.knobs[i].ch + " " + layout.knobs[i].num
+      : preset === 1 && i < 8 ? "cc 1 " + (16 + i) : "cc 1 " + ((i < 8 ? 30 : 38) + (i % 8));
+    if (!map[sig]) map[sig] = "knob:" + i;
+  }
+  for (let i = 0; i < 5; i++) {
+    let sig = preset === 1 ? "note 1 " + [46, 47, 94, 93, 95][i] : "cc 1 " + (25 + i);
+    if (custom) {
+      const a = layout.buttons[i];
+      sig = a.type === 0 ? null : a.type === 2 ? "note " + a.ch + " " + a.num
+        : a.type === 3 ? "status " + [0xFA, 0xFB, 0xFC][a.num] : "cc " + a.ch + " " + a.num;
+    }
+    if (sig) map[sig] = "btn:" + i;
+  }
+  return map;
+}
+
+function tracker() {
+  const held = new Map(), seen = new Set(), faults = new Map();
+  let map = {}, learned = {}, anyPage = true, recent = [];
+  const fault = text => faults.set(text, (faults.get(text) || 0) + 1);
+  function identify(b) {
+    const sig = signature(b);
+    if (learned[sig]) return learned[sig];
+    if (map[sig]) return map[sig];
+    const m = sig.match(/^note 10 (\d+)$/);
+    return anyPage && m && m[1] >= 4 ? "pad:" + ((m[1] - 4) % 16) : null;
+  }
+  function handle(bytes, now) {
+    const b = [...bytes], type = b[0] & 0xF0;
+    if (b[0] === 0xF8 || b[0] === 0xFE || b[0] === 0xF0 || type === 0xA0) return null;   // clock, SysEx, aftertouch
+    const id = identify(b), sig = signature(b);
+    const down = type === 0x90 && b[2] > 0, up = type === 0x80 || (type === 0x90 && b[2] === 0);
+    recent = recent.filter(t => now - t < 1000);
+    recent.push(now);
+    if (recent.length === 200) fault("More than 200 messages in a second: note repeat, a knob or a loop may be flooding.");
+    if (down) {
+      if (held.has(sig)) fault("Note on twice with no note off: " + sig + " (double trigger or stuck).");
+      held.set(sig, { id, at: now });
+      if (b[2] < 10) fault("Very light hit (velocity " + b[2] + ") on " + sig + ": possible false trigger.");
+    } else if (up && !held.delete(sig)) fault("Note off without a note on: " + sig + ".");
+    if (id) seen.add(id);
+    else if (b[0] < 0xF0) fault("Not in this preset's map: " + sig + ". Check the preset, or learn it.");
+    const value = down || up ? " vel " + b[2] : type === 0xB0 ? " = " + b[2] : "";
+    const text = (down ? "on  " : up ? "off " : "") + (down || up ? noteName(b[1]) + "  " : "") + sig + value + (id ? "  → " + id : "");
+    return { id, down, up, value: b[2], cc: type === 0xB0, text };
+  }
+  return {
+    handle, held, seen, faults,
+    stuck: now => [...held].filter(([, h]) => now - h.at > 10000).map(([sig]) => sig),
+    setMap(m, any) { map = m; anyPage = any; },
+    learn: (bytes, id) => { learned[signature(bytes)] = id; },
+    get learned() { return learned; },
+    setLearned: l => { learned = l || {}; },
+    reset: () => { held.clear(); seen.clear(); faults.clear(); },
+  };
+}
+if (typeof module !== "undefined") module.exports = { tracker, mapping, layoutDecode };
+
+// ---- page ------------------------------------------------------------------------------------
+if (typeof document !== "undefined") {
+  const $ = id => document.getElementById(id);
+  const t = tracker(), lit = new Map(), angle = {}, layouts = {};
+  const PALETTE = ["#000", "#f00000", "#f07800", "#f0f000", "#00f000", "#00f0f0", "#0000f0", "#f000f0"];
+  let midi = null, out = null, learning = null, waiting = null;
+  const say = s => { $("status").textContent = s; };
+  t.setLearned(JSON.parse(localStorage.getItem("smcpad-learned") || "{}"));
+
+  const svg = (tag, attrs = {}, ...kids) => {
+    const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    e.append(...kids);
+    return e;
+  };
+  const box = (x, y, width, height, rx) => svg("rect", { x, y, width, height, rx, class: "shape" });
+  const text = (x, y, s) => svg("text", { x, y }, s);
+  const group = (id, ...kids) => { const g = svg("g", {}, ...kids); g.dataset.id = id; return g; };
+
+  function draw() {
+    const preset = Number($("preset").value), layout = layouts[preset];
+    const map = mapping(preset, layout);
+    t.setMap(map, !(preset >= 2 && layout));
+    const pb = Number($("padBank").value) * 16, kb = Number($("knobBank").value) * 8;
+    const label = id => (Object.keys(map).find(k => map[k] === id) || "")
+      .replace(/^note (\d+) (\d+)$/, (_, ch, n) => noteName(Number(n)) + " ch" + ch).replace(/^cc \d+ /, "cc ");
+    const parts = [box(40, 40, 2300, 1500, 130)];
+    for (let n = 0; n < 8; n++) {                                  // knob 1 bottom left
+      const x = n % 2 ? 530 : 224, y = [1295, 958, 621, 285][n >> 1], id = "knob:" + (kb + n);
+      parts.push(group(id, svg("circle", { cx: x, cy: y, r: 90, class: "shape" }), text(x, y - 5, label(id)),
+        text(x, y + 40, angle[id] === undefined ? "" : String(angle[id]))), text(x, y - 108, String(n + 1)));
+      if (n < 4) parts.push(text(x, y + 143, ["RATE", "SWING", "TEMPO", "LATCH"][n]));
+    }
+    for (let n = 0; n < 16; n++) {                                 // pad 1 bottom left
+      const x = [716, 1052, 1389, 1725][n % 4], y = [1153, 816, 480, 143][n >> 2], id = "pad:" + (pb + n);
+      parts.push(text(x + 60, y - 10, "PAD" + (n + 1)), group(id, box(x, y, 285, 285, 14), text(x + 142, y + 150, label(id))));
+      const p = preset >= 2 && layout && layout.pads[pb + n];
+      if (p) parts.push(svg("rect", { x: x + 40, y: y + 235, width: 205, height: 18, rx: 9, fill: PALETTE[p.color] }));
+    }
+    ["BT", "PAD BANK", "KNOB BANK", "<", ">", "PLAY", "STOP", "REC", "SHIFT", "REPEAT"].forEach((name, i) => {
+      const y = [150, 282, 414, 547, 680, 812, 945, 1078, 1210, 1342][i];
+      const face = [box(2095, y, 140, 92, 12), text(2165, y + 58, name.endsWith(" BANK") ? name.split(" ")[0] + " B" : name)];
+      const b = BUTTONS.indexOf(name);
+      if (b >= 0) return parts.push(group("btn:" + b, ...face));
+      const g = svg("g", { class: name.endsWith(" BANK") ? "" : "dim" }, ...face);
+      if (name.endsWith(" BANK")) g.dataset.bank = name === "PAD BANK" ? "padBank" : "knobBank";
+      parts.push(g);
+    });
+    $("device").replaceChildren(...parts);
+    paint();
+  }
+  function paint() {
+    const active = new Set([...t.held.values()].map(h => h.id)), now = performance.now();
+    for (const [id, until] of lit) if (until > now) active.add(id); else lit.delete(id);
+    $("device").querySelectorAll("[data-id]").forEach(e => {
+      e.classList.toggle("on", active.has(e.dataset.id));
+      e.classList.toggle("seen", t.seen.has(e.dataset.id));
+      e.classList.toggle("learning", e.dataset.id === learning);
+    });
+    const stuck = t.stuck(now).map(sig => ["Held for more than 10 seconds: " + sig + " (stuck?)", 1]);
+    const list = [...t.faults, ...stuck].map(([s, n]) => Object.assign(document.createElement("li"), { textContent: s + (n > 1 ? " ×" + n : "") }));
+    $("faults").replaceChildren(...(list.length ? list : [Object.assign(document.createElement("li"), { textContent: "None so far." })]));
+  }
+  function incoming(e) {
+    const b = [...e.data];
+    if (b[0] === 0xF0) {                                           // reply from the firmware
+      if (waiting && b[1] === 0x7D && b[2] === 0x53 && b[3] === 0x4D) { const w = waiting; waiting = null; w(b.slice(4, -1)); }
+      return;
+    }
+    const type = b[0] & 0xF0;
+    if (learning && b[0] !== 0xF8 && b[0] !== 0xFE && type !== 0x80 && type !== 0xA0) {
+      t.learn(b, learning);
+      localStorage.setItem("smcpad-learned", JSON.stringify(t.learned));
+      say("Learned " + signature(b) + " for " + learning + ".");
+      learning = null;
+    }
+    const r = t.handle(b, performance.now());
+    if (!r) return;
+    const log = $("log");
+    log.textContent = (log.textContent + r.text + "\n").split("\n").slice(-300).join("\n");
+    log.scrollTop = log.scrollHeight;
+    if (r.id) {
+      if (!r.up) lit.set(r.id, performance.now() + 250);
+      const [kind, n] = r.id.split(":");
+      if (kind === "knob") { angle[r.id] = r.value; $("knobBank").value = n >= 8 ? 1 : 0; }
+      if (kind === "pad") $("padBank").value = n >= 16 ? 1 : 0;
+    }
+    draw();
+  }
+  // ask the firmware which preset is active, and read the custom layouts (nothing is written)
+  const ask = (command, reply) => new Promise((done, fail) => {
+    waiting = d => { if (d[0] === reply) done(d); };
+    out.send([0xF0, 0x7D, 0x53, 0x4D, ...command, 0xF7]);
+    setTimeout(() => fail(new Error("no answer")), 1500);
+  });
+  async function readDevice() {
+    if (!out) return;
+    try {
+      const me = await ask([0x01], 0x41);
+      for (let slot = 0; slot < 6; slot++) {
+        const d = await ask([0x02, slot], 0x42);
+        if (d[2]) layouts[slot + 2] = layoutDecode(d.slice(3)); else delete layouts[slot + 2];
+      }
+      $("preset").value = me[2];
+      say("Connected. The pad is on preset " + (me[2] + 1) + ".");
+      draw();
+    } catch (e) { say("Listening, but the pad did not report its presets (" + e.message + ")."); }
+  }
+  async function listen() {
+    for (const input of midi.inputs.values()) input.onmidimessage = input.id === $("input").value ? incoming : null;
+    const name = $("input").value ? $("input").selectedOptions[0].textContent : "";
+    out = [...midi.outputs.values()].find(p => p.name === name) || null;
+    say(name ? "Listening to " + name + "." : "No MIDI input: plug the pad in and switch it on.");
+    await readDevice();
+  }
+  async function attach() {
+    const before = $("input").value, inputs = [...midi.inputs.values()];
+    $("input").replaceChildren(...inputs.map(p => Object.assign(document.createElement("option"), { value: p.id, textContent: p.name })));
+    const pick = inputs.find(p => p.id === before) || inputs.find(p => /SMC.?PAD/i.test(p.name) && !/pocket|private/i.test(p.name));
+    if (pick) $("input").value = pick.id;
+    await listen();
+  }
+  $("connect").onclick = async () => {
+    try {
+      midi = await navigator.requestMIDIAccess({ sysex: true });
+      midi.onstatechange = e => { if (e.port.state === "disconnected" || e.port.connection === "closed") attach(); };
+      await attach();
+    } catch (e) { say("Failed: " + e.message); }
+  };
+  $("input").onchange = listen;
+  $("preset").onchange = $("padBank").onchange = $("knobBank").onchange = draw;
+  $("device").onclick = e => {
+    const bank = e.target.closest("[data-bank]");
+    if (bank) { const sel = $(bank.dataset.bank); sel.value = sel.value === "1" ? 0 : 1; return draw(); }
+    const c = e.target.closest("[data-id]");
+    if (!c || !$("learn").checked) return;
+    learning = c.dataset.id;
+    say("Now use that control on the pad...");
+    paint();
+  };
+  $("learn").onchange = () => { learning = null; paint(); };
+  $("forget").onclick = () => { t.setLearned({}); localStorage.removeItem("smcpad-learned"); say("Learned controls forgotten."); };
+  $("reset").onclick = () => { t.reset(); lit.clear(); $("log").textContent = ""; draw(); };
+  ["1 Performance", "2 DAW", "3", "4", "5", "6", "7", "8"].forEach((name, i) =>
+    $("preset").append(Object.assign(document.createElement("option"), { value: i, textContent: name })));
+  setInterval(paint, 300);
+  draw();
+}
+</script>
+</body>
+</html>
