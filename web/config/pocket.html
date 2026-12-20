@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>emvavenator: SMC-PAD Pocket live view</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 13px system-ui, sans-serif; background: #15161a; color: #ddd; max-width: 980px; margin: 16px auto; padding: 0 12px; }
+  h1 { font-size: 19px; } h2 { font-size: 14px; margin: 14px 0 6px; }
+  a { color: #8cf; }
+  button, select { font: inherit; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0; }
+  #status { font-weight: 600; }
+  .cols { display: grid; grid-template-columns: minmax(0, 420px) 1fr; gap: 16px; align-items: start; }
+  #device { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; background: #24262d;
+            border: 2px solid #9a9ca5; border-radius: 22px; padding: 18px; }
+  .pad { aspect-ratio: 1; border: 2px solid #888; border-radius: 10px; padding: 6px; cursor: pointer; user-select: none;
+         display: flex; flex-direction: column; justify-content: space-between; }
+  .pad small { opacity: .65; }
+  .seen { border-color: #5c5; border-width: 4px; }
+  .on { background: #2a7fff; border-color: #fff; color: #fff; }
+  .learning { outline: 3px dashed #fc3; }
+  pre { background: #0e0f12; border: 1px solid #333; border-radius: 6px; padding: 8px; height: 260px; overflow: auto; margin: 0; font-size: 12px; }
+  #faults li { color: #fc6; margin-bottom: 3px; }
+  @media (max-width: 720px) { .cols { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>emvavenator suite · SMC-PAD Pocket live view</h1>
+<p><a href="monitor.html">SMK-25 live view</a> · <a href="fm1.html">FM-1 live view</a> · <a href="index.html">SMC-PAD config</a></p>
+<div class="row">
+  <button id="connect">Connect</button>
+  <label>Input <select id="input"></select></label>
+  <span id="status">Not connected. Use Chrome or Edge.</span>
+</div>
+<div class="row">
+  <button id="learnAll">Learn all 16 pads</button>
+  <label><input type="checkbox" id="learn"> Learn one: click a pad, then hit it</label>
+  <button id="forget">Forget learned</button>
+  <button id="reset">Reset test marks</button>
+</div>
+<div class="cols">
+  <div>
+    <div id="device"></div>
+    <p><small>Green edge: heard from. Blue: held or just hit. Until a pad is learned, the page assumes pads 1–16
+    send notes 36–51 on channel 10 (not confirmed for this device).</small></p>
+  </div>
+  <div>
+    <h2>Possible faults</h2><ul id="faults"><li>None so far.</li></ul>
+    <h2>What the pad sends</h2><pre id="log"></pre>
+  </div>
+</div>
+
+<script>
+"use strict";
+// ---- what a message means: no page code here, so it can be tested ----------------------------
+const NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+const noteName = n => NAMES[n % 12] + (Math.floor(n / 12) - 1);
+function signature(b) {                                     // a message's identity, ignoring its value
+  const type = b[0] & 0xF0, ch = (b[0] & 15) + 1;
+  if (b[0] >= 0xF0) return [...b].join(" ");
+  if (type === 0x90 || type === 0x80) return "note " + ch + " " + b[1];
+  if (type === 0xB0) return "cc " + ch + " " + b[1];
+  if (type === 0xC0) return "program " + ch + " " + b[1];
+  return "status " + b[0];
+}
+function tracker() {
+  const held = new Map(), seen = new Set(), faults = new Map();
+  let learned = {}, recent = [];
+  const fault = text => faults.set(text, (faults.get(text) || 0) + 1);
+  const padOf = sig => {
+    const known = Object.keys(learned).find(i => learned[i] === sig);
+    if (known !== undefined) return Number(known);
+    const m = sig.match(/^note 10 (\d+)$/), i = m ? m[1] - 36 : -1;
+    return i >= 0 && i < 16 && learned[i] === undefined ? i : null;
+  };
+  function handle(bytes, now) {
+    const b = [...bytes], type = b[0] & 0xF0;
+    if (b[0] === 0xF8 || b[0] === 0xFE) return null;                 // clock, active sensing
+    recent = recent.filter(t => now - t < 1000);
+    recent.push(now);
+    if (recent.length === 200) fault("More than 200 messages in a second: aftertouch or note repeat may be flooding.");
+    if (type === 0xA0 || type === 0xD0) return { pad: null, text: "aftertouch " + b.slice(1).join(" ") };
+    const sig = signature(b), pad = padOf(sig);
+    const down = type === 0x90 && b[2] > 0, up = type === 0x80 || (type === 0x90 && b[2] === 0);
+    if (down) {
+      if (held.has(sig)) fault("Note on twice with no note off: " + sig + " (double trigger or stuck).");
+      held.set(sig, { pad, at: now });
+      if (b[2] < 10) fault("Very light hit (velocity " + b[2] + ") on " + sig + ": possible false trigger.");
+    } else if (up && !held.delete(sig)) fault("Note off without a note on: " + sig + ".");
+    if (pad !== null) seen.add(pad);
+    else if (b[0] < 0xF0) fault("Not a known pad: " + sig + ". Learn the pads, or check the bank and preset.");
+    const value = type === 0x90 || type === 0x80 ? " vel " + b[2] : type === 0xB0 ? " = " + b[2] : "";
+    const text = (type === 0x90 || type === 0x80 ? (down ? "on  " : "off ") + noteName(b[1]) + "  " : "") + sig + value
+      + (pad === null ? "" : "  → pad " + (pad + 1));
+    return { pad, down, up, text };
+  }
+  return {
+    handle, held, seen, faults,
+    stuck: now => [...held].filter(([, h]) => now - h.at > 10000).map(([sig]) => sig),
+    learn(pad, bytes) {
+      const sig = signature(bytes);
+      for (const i in learned) if (learned[i] === sig) delete learned[i];
+      learned[pad] = sig;
+    },
+    get learned() { return learned; },
+    setLearned: l => { learned = l || {}; },
+    reset: () => { held.clear(); seen.clear(); faults.clear(); },
+  };
+}
+if (typeof module !== "undefined") module.exports = { tracker };
+
+// ---- page ------------------------------------------------------------------------------------
+if (typeof document !== "undefined") {
+  const $ = id => document.getElementById(id);
+  const t = tracker(), lit = new Map();
+  let midi = null, learning = null, all = false;
+  const say = s => { $("status").textContent = s; };
+  t.setLearned(JSON.parse(localStorage.getItem("pocket-learned") || "{}"));
+
+  // pad 1 is bottom left, pad 16 top right
+  for (const i of [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3]) {
+    const e = document.createElement("div");
+    e.className = "pad";
+    e.dataset.pad = i;
+    e.append(Object.assign(document.createElement("small"), { textContent: (i > 11 ? "Preset " + (i - 11) + " · " : "") + "Pad " + (i + 1) }),
+      document.createElement("b"));
+    $("device").append(e);
+  }
+  function paint() {
+    const active = new Set([...t.held.values()].map(h => h.pad)), now = performance.now();
+    for (const [pad, until] of lit) if (until > now) active.add(pad); else lit.delete(pad);
+    document.querySelectorAll("[data-pad]").forEach(e => {
+      const i = Number(e.dataset.pad), sig = t.learned[i];
+      e.classList.toggle("on", active.has(i));
+      e.classList.toggle("seen", t.seen.has(i));
+      e.classList.toggle("learning", i === learning);
+      e.querySelector("b").textContent = sig ? sig.replace(/^note (\d+) (\d+)$/, (_, ch, n) => noteName(Number(n)) + " ch" + ch)
+                                             : noteName(36 + i) + " ch10?";
+    });
+    const stuck = t.stuck(now).map(sig => ["Held for more than 10 seconds: " + sig + " (stuck?)", 1]);
+    const list = [...t.faults, ...stuck].map(([text, n]) => Object.assign(document.createElement("li"), { textContent: text + (n > 1 ? " ×" + n : "") }));
+    $("faults").replaceChildren(...(list.length ? list : [Object.assign(document.createElement("li"), { textContent: "None so far." })]));
+  }
+  function incoming(e) {
+    const b = [...e.data], type = b[0] & 0xF0;
+    if (learning !== null && ((type === 0x90 && b[2] > 0) || type === 0xB0 || type === 0xC0)) {
+      t.learn(learning, b);
+      localStorage.setItem("pocket-learned", JSON.stringify(t.learned));
+      learning = all && learning < 15 ? learning + 1 : null;
+      say(learning === null ? "Learned." : "Now hit pad " + (learning + 1) + ".");
+    }
+    const r = t.handle(b, performance.now());
+    if (!r) return;
+    if (r.pad !== null && !r.up) lit.set(r.pad, performance.now() + 250);
+    const log = $("log");
+    log.textContent = (log.textContent + r.text + "\n").split("\n").slice(-300).join("\n");
+    log.scrollTop = log.scrollHeight;
+    paint();
+  }
+  function listen() {
+    for (const input of midi.inputs.values()) input.onmidimessage = input.id === $("input").value ? incoming : null;
+    say($("input").value ? "Listening to " + $("input").selectedOptions[0].textContent + "." : "No MIDI input: plug the pad in and switch it on.");
+  }
+  function attach() {
+    const before = $("input").value, inputs = [...midi.inputs.values()];
+    $("input").replaceChildren(...inputs.map(p => Object.assign(document.createElement("option"), { value: p.id, textContent: p.name })));
+    const pick = inputs.find(p => p.id === before) || inputs.find(p => /pocket/i.test(p.name) && !/private/i.test(p.name))
+      || inputs.find(p => /SMC|SINCO/i.test(p.name) && !/private/i.test(p.name));
+    if (pick) $("input").value = pick.id;
+    listen();
+  }
+  $("connect").onclick = async () => {
+    try {
+      midi = await navigator.requestMIDIAccess();
+      midi.onstatechange = attach;
+      attach();
+    } catch (e) { say("Failed: " + e.message); }
+  };
+  $("input").onchange = listen;
+  $("learnAll").onclick = () => { t.setLearned({}); all = true; learning = 0; say("Now hit pad 1."); paint(); };
+  $("device").onclick = e => {
+    const pad = e.target.closest("[data-pad]");
+    if (!pad || !$("learn").checked) return;
+    all = false;
+    learning = Number(pad.dataset.pad);
+    say("Now hit pad " + (learning + 1) + ".");
+    paint();
+  };
+  $("forget").onclick = () => { t.setLearned({}); learning = null; localStorage.removeItem("pocket-learned"); paint(); say("Learned pads forgotten."); };
+  $("reset").onclick = () => { t.reset(); lit.clear(); $("log").textContent = ""; paint(); };
+  setInterval(paint, 300);
+  paint();
+}
+</script>
+</body>
+</html>
