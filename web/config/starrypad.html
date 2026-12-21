@@ -35,7 +35,8 @@
   <span id="status">Not connected. Use Chrome or Edge.</span>
 </div>
 <div class="row">
-  <label>Pad layout <select id="layout"><option value="0">36–51 (presets 1 and 4)</option><option value="1">preset 2</option><option value="2">preset 3</option></select></label>
+  <label>Preset <select id="layout"><option value="0">1 · Ableton drum rack</option><option value="1">2 · FL Studio FPC</option><option value="2">3 · GarageBand</option><option value="3">4 · pads 9–16 are controls</option></select></label>
+  <label>Bank <select id="bank"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option><option>7</option></select></label>
   <button id="learnAll">Learn all 16 pads</button>
   <label><input type="checkbox" id="learn"> Learn one: click a pad, then hit it</label>
   <button id="forget">Forget learned</button>
@@ -45,7 +46,8 @@
   <div>
     <div id="device"></div>
     <p><small>Green edge: heard from. Blue: held or just hit. Until a pad is learned, the page assumes pads 1–16
-    send notes 36–51 on channel 10 (checked on a STARRYPAD MINI_001).</small></p>
+    send notes 36–51 on channel 10 (checked on a STARRYPAD MINI_001).
+    To start in a preset, hold pad 13, 14, 15 or 16 while switching the pad on. Choose the same preset and bank here.</small></p>
   </div>
   <div>
     <h2>Possible faults</h2><ul id="faults"><li>None so far.</li></ul>
@@ -112,7 +114,10 @@ function tracker() {
 }
 // pads 1-16 in each stored preset, all on channel 10 (read from a STARRYPAD MINI_001)
 const LAYOUTS = [null, [37,36,42,54,40,38,46,44,48,47,45,43,0,55,51,53], [49,35,36,51,37,38,40,39,42,46,44,54,41,45,48,52]];
-const layout = i => LAYOUTS[i] ? Object.fromEntries(LAYOUTS[i].map((n, pad) => [pad, "note 10 " + n])) : {};
+// Bank 3 is the one the presets above describe; other banks run upwards from note 4 in steps of 16.
+const layout = (preset, bank = 3) => Object.fromEntries(Array.from({ length: 16 }, (_, pad) =>
+  [pad, "note 10 " + (bank === 3 && LAYOUTS[preset] ? LAYOUTS[preset][pad] : 4 + (bank - 1) * 16 + pad)]));
+const CONTROLS4 = ["Swing −", "Swing +", "Bank −", "Bank +", "Note repeat", "Latch", "Rate −", "Rate +"];   // pads 9-16
 if (typeof module !== "undefined") module.exports = { tracker, layout };
 
 // ---- page ------------------------------------------------------------------------------------
@@ -128,7 +133,7 @@ if (typeof document !== "undefined") {
     const e = document.createElement("div");
     e.className = "pad";
     e.dataset.pad = i;
-    e.append(Object.assign(document.createElement("small"), { textContent: "Pad " + (i + 1) }),
+    e.append(Object.assign(document.createElement("small"), { textContent: (i > 11 ? "Preset " + (i - 11) + " · " : "") + "Pad " + (i + 1) }),
       document.createElement("b"));
     $("device").append(e);
   }
@@ -140,7 +145,7 @@ if (typeof document !== "undefined") {
       e.classList.toggle("on", active.has(i));
       e.classList.toggle("seen", t.seen.has(i));
       e.classList.toggle("learning", i === learning);
-      e.querySelector("b").textContent = sig ? sig.replace(/^note (\d+) (\d+)$/, (_, ch, n) => noteName(Number(n)) + " ch" + ch)
+      e.querySelector("b").textContent = $("layout").value === "3" && i > 7 ? CONTROLS4[i - 8] : sig ? sig.replace(/^note (\d+) (\d+)$/, (_, ch, n) => noteName(Number(n)) + " ch" + ch)
                                              : noteName(36 + i) + " ch10";
     });
     const stuck = t.stuck(now).map(sig => ["Held for more than 10 seconds: " + sig + " (stuck?)", 1]);
@@ -200,12 +205,13 @@ if (typeof document !== "undefined") {
     } catch (e) { say("Failed: " + e.message); }
   };
   $("input").onchange = listen;
-  $("layout").onchange = () => {
-    t.setLearned(layout(Number($("layout").value)));
+  const choose = () => {
+    t.setLearned(layout(Number($("layout").value), Number($("bank").value)));
     localStorage.setItem("starrypad-learned", JSON.stringify(t.learned));
     learning = null;
     t.reset(); lit.clear(); paint();
   };
+  $("layout").onchange = $("bank").onchange = choose;
   $("learnAll").onclick = () => { t.setLearned({}); all = true; learning = 0; say("Now hit pad 1."); paint(); };
   $("device").onclick = e => {
     const pad = e.target.closest("[data-pad]");
