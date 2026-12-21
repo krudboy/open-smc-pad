@@ -35,6 +35,7 @@
   <span id="status">Not connected. Use Chrome or Edge.</span>
 </div>
 <div class="row">
+  <label>Pad layout <select id="layout"><option value="0">36–51 (presets 1 and 4)</option><option value="1">preset 2</option><option value="2">preset 3</option></select></label>
   <button id="learnAll">Learn all 16 pads</button>
   <label><input type="checkbox" id="learn"> Learn one: click a pad, then hit it</label>
   <button id="forget">Forget learned</button>
@@ -109,7 +110,10 @@ function tracker() {
     reset: () => { held.clear(); seen.clear(); faults.clear(); },
   };
 }
-if (typeof module !== "undefined") module.exports = { tracker };
+// pads 1-16 in each stored preset, all on channel 10 (read from a STARRYPAD MINI_001)
+const LAYOUTS = [null, [37,36,42,54,40,38,46,44,48,47,45,43,0,55,51,53], [49,35,36,51,37,38,40,39,42,46,44,54,41,45,48,52]];
+const layout = i => LAYOUTS[i] ? Object.fromEntries(LAYOUTS[i].map((n, pad) => [pad, "note 10 " + n])) : {};
+if (typeof module !== "undefined") module.exports = { tracker, layout };
 
 // ---- page ------------------------------------------------------------------------------------
 if (typeof document !== "undefined") {
@@ -196,6 +200,12 @@ if (typeof document !== "undefined") {
     } catch (e) { say("Failed: " + e.message); }
   };
   $("input").onchange = listen;
+  $("layout").onchange = () => {
+    t.setLearned(layout(Number($("layout").value)));
+    localStorage.setItem("starrypad-learned", JSON.stringify(t.learned));
+    learning = null;
+    t.reset(); lit.clear(); paint();
+  };
   $("learnAll").onclick = () => { t.setLearned({}); all = true; learning = 0; say("Now hit pad 1."); paint(); };
   $("device").onclick = e => {
     const pad = e.target.closest("[data-pad]");
