@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>emvavenator: STARRYPAD live view and colours</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 13px system-ui, sans-serif; background: #15161a; color: #ddd; max-width: 980px; margin: 16px auto; padding: 0 12px; }
+  h1 { font-size: 19px; } h2 { font-size: 14px; margin: 14px 0 6px; }
+  a { color: #8cf; }
+  button, select, input { font: inherit; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0; }
+  #status { font-weight: 600; }
+  .cols { display: grid; grid-template-columns: minmax(0, 460px) 1fr; gap: 16px; align-items: start; }
+  #device { background: #24262d; border: 2px solid #9a9ca5; border-radius: 18px; padding: 16px; }
+  #pads { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .pad { aspect-ratio: 1; border: 4px solid #555; border-radius: 10px; padding: 6px; cursor: pointer; user-select: none;
+         display: flex; flex-direction: column; justify-content: space-between; }
+  .pad small { opacity: .65; }
+  .seen { box-shadow: 0 0 0 2px #5c5; }
+  .on { background: #2a7fff; color: #fff; }
+  .changed { border-style: dashed; }
+  #controls { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 14px; }
+  .ctl { border: 1px solid #666; border-radius: 8px; padding: 6px; text-align: center; }
+  .ctl b { display: block; font-size: 15px; }
+  pre { background: #0e0f12; border: 1px solid #333; border-radius: 6px; padding: 8px; height: 240px; overflow: auto; margin: 0; font-size: 12px; }
+  #faults li { color: #fc6; margin-bottom: 3px; }
+  @media (max-width: 720px) { .cols { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>emvavenator suite · Donner STARRYPAD</h1>
+<p><a href="monitor.html">SMK-25 live view</a> · <a href="fm1.html">FM-1 live view</a> · <a href="index.html">SMC-PAD config</a> · <a href="smcpad.html">SMC-PAD live view</a> · <a href="pocket.html">SMC-PAD Pocket live view</a> · <a href="jam.html">JAM live view</a></p>
+<div class="row">
+  <button id="connect">Connect</button>
+  <label>Input <select id="input"></select></label>
+  <label>Output <select id="output"></select></label>
+  <span id="status">Not connected. Use Chrome or Edge.</span>
+</div>
+<div class="row">
+  <label>Bank <select id="bank"><option>A</option><option>B</option><option>C</option></select></label>
+  <button id="read">Read from pad</button>
+  <label>Hit colour <select id="hit"></select></label>
+  <label>Idle colour <select id="idle"></select></label>
+  <button id="all">Paint all 16</button>
+  <button id="send">Send colours to pad</button>
+</div>
+<div class="row">
+  <button id="shrub">Set knobs and faders for SHRUB (bank A)</button>
+  <button id="backup">Save backup</button>
+  <label>Restore <input type="file" id="restore" accept=".json"></label>
+  <button id="reset">Reset test marks</button>
+</div>
+<p><small>Let go of the pads, knobs and faders before reading or sending: the pad restarts if SysEx arrives while it is sending.
+To paint one pad, pick the colours and click it, then send. The border shows the idle colour.</small></p>
+<div class="cols">
+  <div>
+    <div id="device">
+      <div id="controls"></div>
+      <div id="pads"></div>
+    </div>
+    <p><small>Green ring: heard from. Blue: held or just hit. Dashed border: colour not sent yet.</small></p>
+  </div>
+  <div>
+    <h2>Possible faults</h2><ul id="faults"><li>None so far.</li></ul>
+    <h2>What the pad sends</h2><pre id="log"></pre>
+  </div>
+</div>
+
+<script>
+"use strict";
+// ---- protocol: no page code here, so it can be tested ------------------------------------------
+// From https://github.com/ingo-eichhorst/starrypad-interface (MIT, (c) 2026 Ingo Eichhorst):
+// STARRYPAD-PROTOCOL.md. F0 43 56 <cmd> ... F7; a config is 13 blocks; a write must send all 13.
+const COLORS = ["off", "red", "green", "blue", "yellow", "purple", "cyan", "white"];
+const CSS = ["#333", "#e33", "#3b3", "#36f", "#ec3", "#a4e", "#3cc", "#eee"];
+const SIZES = [12, 32, 32, 32, 32, 32, 32, 24, 24, 20, 20, 16, 16];        // blocks 1..13
+const COLOR_SETS = { A: [11, 0, 12], B: [12, 0, 8], C: [13, 0, 8] };       // block, hit offset, idle offset
+const DUMP = [0xF0, 0x43, 0x56, 0x03, 0x00, 0xF7];
+const message = (id, data) => [0xF0, 0x43, 0x56, 0x02, 0x00, id, ...data, 0xF7];
+function parseBlock(m) {
+  if (m.length < 8 || m[0] !== 0xF0 || m[1] !== 0x43 || m[2] !== 0x56 || m[3] !== 0x02) return null;
+  const id = m[5], data = [...m].slice(6, -1);
+  return SIZES[id - 1] === data.length ? { id, data } : null;
+}
+function colorAt(bank, pad, slot) {                                        // pad 0..15, slot 0 hit, 1 idle
+  const [id, hit, idle] = COLOR_SETS[bank];
+  return { id, byte: (slot ? idle : hit) + (pad >> 1), shift: (pad & 1) * 4 };
+}
+function getColor(blocks, bank, pad, slot) {
+  const { id, byte, shift } = colorAt(bank, pad, slot);
+  return (blocks[id][byte] >> shift) & 15;
+}
+function setColor(blocks, bank, pad, slot, colour) {
+  if (!(colour >= 0 && colour <= 7)) throw new Error("Colour must be 0 to 7.");
+  const { id, byte, shift } = colorAt(bank, pad, slot);
+  blocks[id][byte] = (blocks[id][byte] & ~(15 << shift)) | (colour << shift);
+}
+// Pads: 4 bytes each in blocks 2..7, the note is byte 1.
+const padNote = (blocks, bank, pad) => blocks[2 + "ABC".indexOf(bank) * 2 + (pad >> 3)][(pad & 7) * 4 + 1];
+// Knobs (block 8), faders (block 9): 2 per bank, 4 bytes each, CC is byte 1. Buttons: block 10.
+const CONTROLS = [["K1", 8, 0], ["K2", 8, 1], ["F1", 9, 0], ["F2", 9, 1]];
+const controlCc = (blocks, bank, i) => i < 4
+  ? blocks[CONTROLS[i][1]][("ABC".indexOf(bank) * 2 + CONTROLS[i][2]) * 4 + 1]
+  : blocks[10][(i - 4) * 4 + 1];
+const FACTORY_CC = { A: [28, 9, 20, 21], B: [12, 13, 22, 23], C: [14, 15, 24, 25] };
+const BUTTON_CC = [26, 27, 60, 62];
+// SHRUB: K1 sequence (14), K2 drum pattern (15), F1 volume (7), F2 CC 74.
+const SHRUB_CC = [14, 15, 7, 74];
+function applyShrub(blocks) {
+  SHRUB_CC.forEach((cc, i) => { blocks[CONTROLS[i][1]][CONTROLS[i][2] * 4 + 1] = cc; });
+}
+function checkBlocks(blocks) {                                             // for a restored file
+  SIZES.forEach((n, i) => {
+    const d = blocks && blocks[i + 1];
+    if (!Array.isArray(d) || d.length !== n || !d.every(v => Number.isInteger(v) && v >= 0 && v < 128))
+      throw new Error("Not a STARRYPAD backup: block " + (i + 1) + " is missing or wrong.");
+  });
+  for (const bank in COLOR_SETS)
+    for (let pad = 0; pad < 16; pad++)
+      for (const slot of [0, 1])
+        if (getColor(blocks, bank, pad, slot) > 7) throw new Error("Backup holds a colour the pad would reject.");
+  return blocks;
+}
+// port: send(bytes), and listen(fn) returning a function that stops listening.
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function readOnce(port, timeout) {
+  return new Promise(resolve => {
+    const blocks = {};
+    const done = v => { clearTimeout(timer); stop(); resolve(v); };
+    const timer = setTimeout(() => done(null), timeout);
+    const stop = port.listen(m => {
+      const p = parseBlock(m);
+      if (!p) return;
+      blocks[p.id] = p.data;
+      if (Object.keys(blocks).length === 13) done(blocks);
+    });
+    port.send(DUMP);
+  });
+}
+async function readConfig(port, timeout = 1500) {                          // the pad may ignore the first request
+  const blocks = await readOnce(port, timeout) || await readOnce(port, timeout);
+  if (!blocks) throw new Error("The pad did not answer. Unplug it, plug it back in and try again.");
+  return blocks;
+}
+// read, keep a backup, change, write all 13, read back and compare
+async function changeConfig(port, edit, keep, gap = 50, timeout = 1500) {
+  const blocks = await readConfig(port, timeout);
+  keep(JSON.parse(JSON.stringify(blocks)));
+  edit(blocks);
+  for (let id = 1; id <= 13; id++) { port.send(message(id, blocks[id])); await sleep(gap); }
+  const back = await readConfig(port, timeout);
+  if (JSON.stringify(back) !== JSON.stringify(blocks)) throw new Error("Sent, but the pad reads back something else.");
+  return back;
+}
+if (typeof module !== "undefined")
+  module.exports = { message, parseBlock, getColor, setColor, padNote, controlCc, applyShrub, checkBlocks, readConfig, changeConfig };
+
+// ---- page ------------------------------------------------------------------------------------
+if (typeof document !== "undefined") {
+  const $ = id => document.getElementById(id);
+  const NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+  const noteName = n => NAMES[n % 12] + (Math.floor(n / 12) - 1);
+  const held = new Set(), lit = new Map(), seen = new Set(), values = new Map(), faults = new Map();
+  const listeners = new Set(), pending = {};                               // pending: "A 3" -> [hit, idle]
+  let midi = null, config = null, busy = false, lastPlayed = -1e9;
+  const say = s => { $("status").textContent = s; };
+  const fault = text => faults.set(text, (faults.get(text) || 0) + 1);
+  const bank = () => $("bank").value;
+
+  for (const id of ["hit", "idle"])
+    $(id).append(...COLORS.map((c, i) => new Option(c, i)));
+  $("hit").value = 2;
+  $("idle").value = 0;
+  const controlNames = ["K1", "K2", "F1", "F2", "Button 1", "Button 2", "Play", "Rec"];
+  controlNames.forEach(name => {
+    const e = document.createElement("div");
+    e.className = "ctl";
+    e.append(Object.assign(document.createElement("small"), { textContent: name }),
+      document.createElement("b"), document.createElement("small"));
+    $("controls").append(e);
+  });
+  const pads = [];
+  // pad 1 is bottom left, pad 16 top right
+  for (const i of [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3]) {
+    const e = document.createElement("div");
+    e.className = "pad";
+    e.dataset.pad = i;
+    e.append(Object.assign(document.createElement("small"), { textContent: "Pad " + (i + 1) }),
+      document.createElement("b"), document.createElement("small"));
+    pads[i] = e;
+    $("pads").append(e);
+  }
+
+  const note = i => config ? padNote(config, bank(), i) : 36 + "ABC".indexOf(bank()) * 16 + i;
+  const ccOf = i => config ? controlCc(config, bank(), i) : i < 4 ? FACTORY_CC[bank()][i] : BUTTON_CC[i - 4];
+  function paint() {
+    const now = performance.now();
+    pads.forEach((e, i) => {
+      const n = note(i), change = pending[bank() + " " + i];
+      const colours = change || (config ? [0, 1].map(s => getColor(config, bank(), i, s)) : null);
+      const on = held.has(n) || lit.get(n) > now;
+      e.classList.toggle("on", on);
+      e.classList.toggle("seen", seen.has("n" + n));
+      e.classList.toggle("changed", Boolean(change));
+      e.style.borderColor = colours ? CSS[colours[1]] : "#555";
+      e.style.background = on && colours ? CSS[colours[0]] : "";
+      e.querySelector("b").textContent = noteName(n);
+      e.lastChild.textContent = colours ? "hit " + COLORS[colours[0]] : "";
+    });
+    [...$("controls").children].forEach((e, i) => {
+      const cc = ccOf(i);
+      e.querySelector("b").textContent = values.has(cc) ? values.get(cc) : "–";
+      e.lastChild.textContent = "CC " + cc;
+    });
+    const list = [...faults].map(([text, n]) => Object.assign(document.createElement("li"), { textContent: text + (n > 1 ? " ×" + n : "") }));
+    $("faults").replaceChildren(...(list.length ? list : [Object.assign(document.createElement("li"), { textContent: "None so far." })]));
+    for (const id of ["read", "send", "shrub", "backup"]) $(id).disabled = busy;
+    $("restore").disabled = busy;
+  }
+  // MIDI arrives far faster than the screen can redraw: collect, then draw once per frame
+  const logLines = [];
+  let queued = false;
+  function later() {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      paint();
+      if (logLines.length) {
+        const log = $("log");
+        log.textContent = (log.textContent + logLines.splice(0).join("")).split("\n").slice(-200).join("\n");
+        log.scrollTop = log.scrollHeight;
+      }
+    });
+  }
+  function incoming(e) {
+    const b = [...e.data], type = b[0] & 0xF0, ch = (b[0] & 15) + 1;
+    listeners.forEach(fn => fn(b));
+    if (b[0] >= 0xF0) return;
+    lastPlayed = performance.now();
+    if (type === 0xA0 || type === 0xD0) return;                            // aftertouch
+    if (type === 0x90 && b[2] > 0) {
+      if (held.has(b[1])) fault("Note on twice with no note off: " + noteName(b[1]) + " (double trigger or stuck).");
+      held.add(b[1]); seen.add("n" + b[1]); lit.set(b[1], lastPlayed + 250);
+      if (b[2] < 10) fault("Very light hit (velocity " + b[2] + ") on " + noteName(b[1]) + ".");
+      if (ch !== 10) fault("A pad note arrived on channel " + ch + ", not 10: SHRUB drums listen on 10.");
+      logLines.push("on  " + noteName(b[1]) + " ch" + ch + " vel " + b[2] + "\n");
+    } else if (type === 0x80 || type === 0x90) {
+      held.delete(b[1]);
+      logLines.push("off " + noteName(b[1]) + " ch" + ch + "\n");
+    } else if (type === 0xB0) {
+      values.set(b[1], b[2]);
+      logLines.push("cc " + b[1] + " ch" + ch + " = " + b[2] + "\n");
+    } else logLines.push(b.join(" ") + "\n");
+    later();
+  }
+  const out = () => midi && midi.outputs.get($("output").value);
+  const port = {
+    send: m => out().send(m),
+    listen: fn => { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+  function keep(blocks) {                                                  // the first one read is never overwritten
+    const json = JSON.stringify({ blocks });
+    if (!localStorage.getItem("starrypad-first")) localStorage.setItem("starrypad-first", json);
+    localStorage.setItem("starrypad-last", json);
+  }
+  function download(name, blocks) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([JSON.stringify({ blocks }, null, 1)], { type: "application/json" }));
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+  // one SysEx job at a time, and only when the pad has been quiet for 1.5 s
+  async function job(what, work) {
+    if (busy) return;
+    if (!out() || !$("input").value) { say("Connect the pad first."); return; }
+    busy = true;
+    paint();
+    try {
+      say(what + ": waiting for the pad to be quiet…");
+      const started = performance.now();
+      while (performance.now() - lastPlayed < 1500) {
+        if (performance.now() - started > 15000) throw new Error("The pad keeps sending; nothing was done.");
+        await sleep(100);
+      }
+      say(what + "…");
+      say(await work());
+    } catch (e) { say(e.message); }
+    busy = false;
+    paint();
+  }
+  const firstCopy = () => {                                               // a file on disk before the first write
+    if (sessionStorage.getItem("starrypad-saved")) return b => keep(b);
+    return b => { keep(b); download("starrypad-before-write.json", b); sessionStorage.setItem("starrypad-saved", "1"); };
+  };
+
+  function listen() {
+    for (const input of midi.inputs.values()) input.onmidimessage = input.id === $("input").value ? incoming : null;
+    config = null;
+    held.clear();
+    say($("input").value ? "Listening to " + $("input").selectedOptions[0].textContent + ". Press Read to see its notes and colours."
+                         : "No MIDI input: plug the pad in.");
+    paint();
+  }
+  function fill(select, ports) {
+    const before = $(select).value, list = [...ports.values()];
+    $(select).replaceChildren(...list.map(p => new Option(p.name, p.id)));
+    const pick = list.find(p => p.id === before) || list.find(p => p.name === "STARRYPAD") || list.find(p => /starry|donner/i.test(p.name));
+    $(select).value = pick ? pick.id : "";
+    return $(select).value !== before;
+  }
+  function attach() {
+    const changed = [fill("input", midi.inputs), fill("output", midi.outputs)].some(Boolean);
+    if (changed) listen();
+  }
+  $("connect").onclick = async () => {
+    try {
+      midi = await navigator.requestMIDIAccess({ sysex: true });
+      midi.onstatechange = attach;
+      attach();
+      listen();
+    } catch (e) { say("Failed: " + e.message); }
+  };
+  $("input").onchange = listen;
+  $("bank").onchange = paint;
+  $("read").onclick = () => job("Reading", async () => {
+    config = await readConfig(port);
+    keep(config);
+    return "Read from the pad.";
+  });
+  $("pads").onclick = e => {
+    const pad = e.target.closest("[data-pad]");
+    if (!pad) return;
+    pending[bank() + " " + pad.dataset.pad] = [Number($("hit").value), Number($("idle").value)];
+    paint();
+  };
+  $("all").onclick = () => {
+    for (let i = 0; i < 16; i++) pending[bank() + " " + i] = [Number($("hit").value), Number($("idle").value)];
+    paint();
+  };
+  $("send").onclick = () => {
+    const changes = Object.entries(pending);
+    if (!changes.length) { say("Nothing to send: click some pads first."); return; }
+    job("Sending colours", async () => {
+      config = await changeConfig(port, blocks => {
+        for (const [key, colours] of changes) {
+          const [b, i] = key.split(" ");
+          colours.forEach((c, slot) => setColor(blocks, b, Number(i), slot, c));
+        }
+      }, firstCopy());
+      for (const [key] of changes) delete pending[key];
+      return "Colours sent and read back correctly.";
+    });
+  };
+  $("shrub").onclick = () => {
+    if (!confirm("Change bank A on the pad: K1 to CC 14 (sequence), K2 to CC 15 (drum pattern), F1 to CC 7, F2 to CC 74?")) return;
+    job("Setting knobs and faders", async () => {
+      config = await changeConfig(port, applyShrub, firstCopy());
+      values.clear();
+      return "Knobs and faders set and read back correctly.";
+    });
+  };
+  $("backup").onclick = () => job("Reading", async () => {
+    config = await readConfig(port);
+    keep(config);
+    download("starrypad-backup.json", config);
+    return "Backup saved to your downloads.";
+  });
+  $("restore").onchange = async () => {
+    const file = $("restore").files[0];
+    $("restore").value = "";
+    if (!file) return;
+    let saved;
+    try { saved = checkBlocks(JSON.parse(await file.text()).blocks); }
+    catch (e) { say(e.message); return; }
+    if (!confirm("Replace everything on the pad with " + file.name + "?")) return;
+    job("Restoring", async () => {
+      config = await changeConfig(port, blocks => Object.assign(blocks, saved), firstCopy());
+      return "Restored and read back correctly.";
+    });
+  };
+  $("reset").onclick = () => { held.clear(); lit.clear(); seen.clear(); values.clear(); faults.clear(); $("log").textContent = ""; paint(); };
+  setInterval(paint, 300);
+  paint();
+}
+</script>
+</body>
+</html>
